@@ -345,6 +345,15 @@ async def test_after_a_no_only_a_changed_ticket_is_asked_again(desk: Desk) -> No
     assert len(desk.jobs()) == 2
 
 
+async def test_with_the_switch_off_no_ticket_is_read(desk: Desk) -> None:
+    desk.world.ticket("DEMO-1", "Platforms: LinkedIn", "Caption: Words.")
+    assert desk.db.rpc("ops_jira(false)") is False
+    assert await desk.run() == []
+    assert desk.jobs() == []
+    assert desk.db.rpc("ops_jira(true)") is True
+    assert await desk.run() == [("DEMO-1", "queued", None)]
+
+
 async def test_jira_being_down_changes_nothing(desk: Desk) -> None:
     desk.world.ticket("DEMO-1", "Platforms: myspace", "Caption: Words.")
     before = await desk.run()

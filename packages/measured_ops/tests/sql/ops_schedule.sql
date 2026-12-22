@@ -3,7 +3,7 @@
 --
 -- Who gains what:
 --   his session   ops_plan() reads what is scheduled and the tickets; ops_cancel() stops one post
---                 he approved that has not gone out yet.
+--                 he approved that has not gone out yet; ops_jira() turns reading tickets on or off.
 --   ops_worker    writes ops.tickets, and adds and removes rows of ops.media (it still cannot
 --                 change one). It still cannot write a decision.
 --   the storage account ops-worker@example.com (Authentication > Users > Add user): adds, reads
@@ -21,6 +21,7 @@ drop policy if exists worker_all on ops.tickets;
 create policy worker_all on ops.tickets to ops_worker using (true) with check (true);
 grant select, insert, update, delete on ops.tickets to ops_worker;
 
+alter table ops.controls add column if not exists jira_on boolean not null default true;
 alter table ops.posts add column if not exists noted_at timestamptz;  -- when its ticket was told
 
 drop policy if exists worker_adds on ops.media;
@@ -56,7 +57,15 @@ begin
        join ops.runs r on r.id = a.run_id join ops.jobs j on j.id = r.job_id
        where a.state = 'waiting' and d.approved and a.params ->> 'post_at' is not null) s),
     'tickets', (select coalesce(jsonb_agg(to_jsonb(t) order by t.jira_key), '[]') from ops.tickets t
-       where t.state <> 'queued'));
+       where t.state <> 'queued' and (select c.jira_on from ops.controls c where c.id)));
+end $$;
+
+create or replace function public.ops_jira(p_on boolean) returns boolean
+  language plpgsql security definer set search_path = '' as $$
+begin
+  if not public.is_waitlist_admin() then raise exception 'denied' using errcode = '42501'; end if;
+  update ops.controls set jira_on = p_on where id;
+  return p_on;
 end $$;
 
 -- Stops a post he approved, up to the moment the worker takes it. His yes stays on record.
@@ -72,5 +81,5 @@ begin
   return case when n = 1 then 'recorded' else 'gone' end;
 end $$;
 
-revoke all on function public.ops_plan(), public.ops_cancel(uuid) from public, anon;
-grant execute on function public.ops_plan(), public.ops_cancel(uuid) to authenticated;
+revoke all on function public.ops_plan(), public.ops_cancel(uuid), public.ops_jira(boolean) from public, anon;
+grant execute on function public.ops_plan(), public.ops_cancel(uuid), public.ops_jira(boolean) to authenticated;
