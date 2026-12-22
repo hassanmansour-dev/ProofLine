@@ -439,7 +439,7 @@ def test_buffer_names_the_missing_variable() -> None:
 
 # ── wiring ──────────────────────────────────────────────────────────────────────────────
 
-CONFIG = 'version = 1\n[channels.demo]\nplatform = "linkedin"\n[author]\ntitle = "Demo Engineer"\n'
+CONFIG = 'version = 1\n[channels.demo]\nplatform = "linkedin"\npersonal = false\n[author]\ntitle = "Demo Engineer"\n'
 
 
 def test_posting_alone_builds_the_executor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -474,3 +474,13 @@ def test_a_broken_posting_config_stops_the_start(tmp_path: Path) -> None:
 
 def test_the_demo_config_sends_nothing() -> None:
     assert set(facts().connectors().values()) == {"manual"}
+
+
+def test_the_worker_database_holds_the_attempts_when_no_log_url_is_set(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("MEASURED_OPS_TEST_DATABASE_URL", "postgresql://a@db/a")
+    url = "postgresql://ops_worker@db/ops_t_1"  # nothing connects here
+    for logs in ({}, {"MEASURED_OPS_LOGS_URL": " "}):
+        found = attempts_from_env({"MEASURED_OPS_DB_URL": url, **logs})
+        assert type(found).__name__ == "PostgresAttempts"

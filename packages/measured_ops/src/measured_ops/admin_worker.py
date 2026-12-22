@@ -234,7 +234,11 @@ async def _loop(
     poll_s: float,
     stop: asyncio.Event,
 ) -> None:
-    due = next_run(datetime.now(UTC), settings.times, settings.tz)
+    now = datetime.now(UTC)
+    due = next_run(now, settings.times, settings.tz)
+    if plans and now.astimezone(settings.tz).time() >= settings.times[0]:
+        # A restart across this morning's slot: the key makes a second one add nothing.
+        await _scheduled("weekly plan", queue_weekly_plan(store, now, settings.tz))
     while True:
         await lock.check()
         await bridge.tick()

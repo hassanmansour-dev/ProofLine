@@ -11,6 +11,7 @@ from pydantic import ValidationError
 
 from measured_ops.checks import build_action_checks
 from measured_ops.posting import LinkResult, PostCheck, check_post
+from measured_ops.posting.facts import Channel
 from measured_ops.posting.figures import find_figures
 from measured_ops.tools.errors import ScopeError
 from measured_ops.tools.specs import PUBLISH_POST
@@ -284,3 +285,43 @@ async def test_action_checks_hook_covers_posts_and_nothing_else() -> None:
 def test_a_bad_posting_config_is_refused(change: dict[str, Any]) -> None:
     with pytest.raises(ValidationError):
         facts(**{"episodes": (), **change})
+
+
+async def test_a_curly_apostrophe_or_a_hidden_joiner_does_not_get_past_the_channel() -> None:
+    demo = facts().model_copy(update={"business_terms": ("L'IA au travail", "workshop")})
+    for text in (
+        "L\u2019IA au travail revient.",
+        "L'IA\u00a0au travail revient.",
+        "A work\u200dshop.",
+    ):
+        found = await _check("channel", demo, channel="linkedin_personal", text=text)
+        assert found.level == "hold", text
+
+
+@pytest.mark.parametrize("char", ["\u00ad", "\u061c", "\u2028", "\u2062", "\u180e", "\U000e0041"])
+def test_characters_he_cannot_see_are_refused(char: str) -> None:
+    with pytest.raises(ValidationError, match="can't be reviewed"):
+        post(text=f"A work{char}shop.")
+
+
+def test_an_emoji_made_of_several_characters_is_fine() -> None:
+    assert post(text="\U0001f469\u200d\U0001f4bb \u2764\ufe0f")
+
+
+@pytest.mark.parametrize(
+    ("text", "keys"),
+    [
+        ("70-80% of runs", [("percent", "70"), ("percent", "80")]),
+        ("70 to 80 percent", [("percent", "70"), ("percent", "80")]),
+        ("40 pct, 40pc, 40 per-cent", [("percent", "40")] * 3),
+        ("2/3 of teams", [("ratio", "2/3")]),
+    ],
+)
+def test_figures_written_in_other_ways(text: str, keys: list[tuple[str, str]]) -> None:
+    assert [f.key for f in find_figures(text)] == keys
+
+
+def test_a_linkedin_channel_says_whose_it_is() -> None:
+    with pytest.raises(ValidationError, match="personal = true or false"):
+        Channel(platform="linkedin")
+    assert not Channel(platform="tiktok").personal

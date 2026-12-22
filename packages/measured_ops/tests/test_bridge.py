@@ -50,6 +50,7 @@ from measured_ops.ops_store import (
     open_store,
     payload_hash,
 )
+from measured_ops.posting.errors import PublishUncertainError
 from measured_ops.prices import load_model_prices
 from measured_ops.supervisor import build_supervisor
 from measured_ops.tools.errors import ToolError
@@ -308,6 +309,15 @@ async def test_an_agent_that_keeps_failing_spends_two_passes_at_most(
         ("failed", f"stopped {MAX_AGENT_TRIES} times: ValueError")
     ]
     assert "text of the draft" not in caplog.text
+
+
+async def test_an_error_that_says_what_to_do_is_shown(db: OpsDb) -> None:
+    agent = SlowAgent(error=PublishUncertainError("look at the channel, then forget abc"))
+    async with bridge_on(db, agents=[agent]) as (bridge, _, _):
+        db.enqueue("ops", "Work.")
+        await settle(bridge, 4)
+    [(error,)] = db.sql("select error from ops.runs")
+    assert error.endswith("look at the channel, then forget abc")
 
 
 async def test_a_run_that_cannot_be_handled_ends_as_failed(

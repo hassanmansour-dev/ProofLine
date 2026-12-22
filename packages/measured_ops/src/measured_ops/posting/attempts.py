@@ -155,7 +155,9 @@ class PostgresAttempts(_Pg):
 def attempts_from_env(env: Mapping[str, str] | None = None) -> PublishAttempts:
     values = os.environ if env is None else env
     url = values.get(ENV_LOGS, "").strip()
-    if url:
+    if not url:  # the worker keeps them in its own database, so its commands look there too
+        url = values.get("MEASURED_OPS_DB_URL", "").strip()
+    if url.startswith(("postgresql://", "postgres://")):
         return PostgresAttempts(url)
     raw = values.get(ENV, "").strip()
     return FileAttempts(

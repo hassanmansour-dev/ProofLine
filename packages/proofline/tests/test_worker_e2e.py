@@ -18,6 +18,7 @@ from typer.testing import CliRunner
 
 from measured_ops import admin_worker
 from measured_ops.posting.links import HttpLinkChecker, LinkResult
+from measured_ops.tools.errors import ToolConfigError
 from proofline import cli
 from proofline.worker import build_wiring
 from tests.conftest import PG_ENV
@@ -128,4 +129,16 @@ def test_a_plan_without_tools_stops_the_start(
 ) -> None:
     monkeypatch.setenv("MEASURED_OPS_PLAN_CONFIG", str(CONFIG / "plan.demo.toml"))
     with pytest.raises(RuntimeError, match="MEASURED_OPS_TOOLS_CONFIG"):
+        build_wiring(make_deps(tmp_path, FakeLLM()))
+
+
+def test_a_plan_for_an_unknown_agent_stops_the_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    demo = (CONFIG / "plan.demo.toml").read_text("utf-8")
+    plan = tmp_path / "plan.toml"
+    plan.write_text(demo.replace('agent = "content"', 'agent = "nobody"'), "utf-8")
+    monkeypatch.setenv("MEASURED_OPS_PLAN_CONFIG", str(plan))
+    monkeypatch.setenv("MEASURED_OPS_TOOLS_CONFIG", str(CONFIG / "tools.demo.toml"))
+    with pytest.raises(ToolConfigError):
         build_wiring(make_deps(tmp_path, FakeLLM()))

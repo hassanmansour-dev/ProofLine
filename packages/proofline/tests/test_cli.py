@@ -361,7 +361,7 @@ def test_propose_with_a_channel_waits_with_a_post(
 
     config = tmp_path / "posting.toml"
     config.write_text(
-        'version = 1\n[channels.demo]\nplatform = "linkedin"\n[author]\ntitle = "Engineer"\n',
+        'version = 1\n[channels.demo]\nplatform = "linkedin"\npersonal = false\n[author]\ntitle = "Engineer"\n',
         encoding="utf-8",
     )
     url = f"sqlite:///{tmp_path / 'ops.db'}"

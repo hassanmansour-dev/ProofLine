@@ -26,6 +26,10 @@ def build_wiring(deps: Deps) -> tuple[Wire, list[AgentRow], JudgeLog]:
     plan = plan_config_from_env()
     if plan is not None and tools is None:
         raise ToolConfigError("a plan config needs MEASURED_OPS_TOOLS_CONFIG: it reads tickets")
+    if plan is not None and tools is not None:
+        build_orchestrator(tools, plan)  # only to check it: a missing part stops the start
+        if unknown := plan.assignable - {AGENT_NAME}:
+            raise ToolConfigError(f"the plan gives tickets to unknown agents: {sorted(unknown)}")
     executors = executors_from_env()
     judge_log = judge_log_from_env()
     content = ContentAgent(deps, judge_log=judge_log, channels=facts.connectors() if facts else {})

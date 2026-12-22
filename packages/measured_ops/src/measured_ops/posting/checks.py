@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import unicodedata
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
@@ -32,7 +33,15 @@ class PostCheck(BaseModel):
 
 
 def _all_text(params: PublishParams) -> str:
-    return "\n\n".join(t for t in (params.text, params.first_comment) if t)
+    """What the checks read: without the invisible characters an emoji may contain, so
+    none of them can split a word or a figure."""
+    text = "\n\n".join(t for t in (params.text, params.first_comment) if t)
+    return "".join(c for c in text if unicodedata.category(c) != "Cf")
+
+
+def _folded(text: str) -> str:
+    """One spelling for typographic variants: a curly apostrophe is an apostrophe."""
+    return re.sub("[\u2018\u2019\u02bc\u0060\u00b4]", "'", unicodedata.normalize("NFKC", text))
 
 
 def _list(items: list[str]) -> str:
@@ -42,8 +51,8 @@ def _list(items: list[str]) -> str:
 
 
 def _has_word(text: str, phrase: str) -> bool:
-    words = r"\s+".join(re.escape(w) for w in phrase.split())
-    return bool(re.search(rf"(?<!\w){words}(?!\w)", text, re.I))
+    words = r"\s+".join(re.escape(w) for w in _folded(phrase).split())
+    return bool(re.search(rf"(?<!\w){words}(?!\w)", _folded(text), re.I))
 
 
 # 1 ── email footer ──────────────────────────────────────────────────────────────────────

@@ -21,7 +21,8 @@ to look for the post before retrying a request that timed out.
    manual to Buffer after the approval, the action is refused.
 2. **Never "auto".** `ApprovalPolicy` refuses to load a table that says so. A code rule, not a
    default: a wrong line in a private table must not publish.
-3. **Nine checks, `ok` / `warn` / `hold`:** email footer, statistic, job title, link, book
+3. **Ten checks, `ok` / `warn` / `hold`** (the tenth keeps business offers off personal
+   channels)**:** email footer, statistic, job title, link, book
    price, episode order, length, hashtags, French. Rules in code, facts in a TOML config; the
    real config is private. They run for the approval page (`ActionChecks`) and **again in the
    executor**, where any hold refuses. A link can break, and the config can change, between

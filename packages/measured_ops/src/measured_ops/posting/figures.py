@@ -3,7 +3,7 @@
 `35%`, `35 percent` and `35 pour cent` are one figure; so are `$1,200` and `1 200 $`. Pure.
 
 Covered: percentages (digits or words), money, multipliers (`3x`, `3 times`), ratios
-(`3 in 10`, `3 sur 10`, `8/10`), and large numbers (1,000 and up, `5k`, `2 million`; not a
+(`3 in 10`, `3 sur 10`, `8/10`, `2/3`), and large numbers (1,000 and up, `5k`, `2 million`; not a
 year). Not covered, on purpose: small counts and durations (`3 agents`, `10 minutes`) and
 plain decimals, which are usually versions. The human reads those.
 """
@@ -40,9 +40,17 @@ _CURRENCY = {
     "euro": "€",
     "euros": "€",
 }
-_PERCENT = r"(?:%|percent\b|per cent\b|pour cent\b|percentage points?\b|points? de pourcentage\b)"
+_PERCENT = r"(?:%|percent\b|per[ -]cent\b|pct\b|pc\b|pour cent\b|percentage points?\b|points? de pourcentage\b)"
 
 _PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (  # the low end of a range: 70-80%, 70 to 80 percent
+        "percent",
+        re.compile(
+            rf"(?P<n>{_NUM})(?={_S}?(?:[-\u2013]|\b(?:to|and|or|à|et|ou)\b){_S}?"
+            rf"\d+(?:[.,]\d+)?(?:{_S}|-)?{_PERCENT})",
+            re.I,
+        ),
+    ),
     ("percent", re.compile(rf"(?P<n>{_NUM})(?:{_S}|-)?{_PERCENT}", re.I)),
     (
         "percent_words",
@@ -69,7 +77,7 @@ _PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             rf"(?P<n>{_NUM}){_S}(?:in|out of|of|sur){_S}(?P<d>(?!(?:19|20)\d\d\b)\d+)\b", re.I
         ),
     ),
-    ("ratio", re.compile(r"(?<![\w./])(?P<n>\d+(?:[.,]\d+)?)/(?P<d>5|10|100)(?![\w/])")),
+    ("ratio", re.compile(r"(?<![\w./])(?P<n>\d+(?:[.,]\d+)?)/(?P<d>3|4|5|10|100)(?![\w/])")),
     ("number", re.compile(rf"(?P<n>{_NUM}){_SCALE}(?![\w])")),
 )
 _IGNORED = re.compile(r"https?://\S+|www\.\S+|(?<!\w)#\w+", re.I)

@@ -25,6 +25,7 @@ import builtins
 import hashlib
 import json
 import re
+import unicodedata
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -272,11 +273,18 @@ class CalendarBlockSpec(ActionSpec[BlockParams]):
 
 POST_TEXT_MAX = 3000
 FIRST_COMMENT_MAX = 1250  # LinkedIn's limit for a first comment, in Buffer's reference
-# Control, zero-width and text-direction characters (but newline and tab): text the human
-# can't see, or sees in another order than the reader does.
-_UNSEEN = re.compile(
-    r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u200b\u200c\u200e\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]"
-)
+# Two invisible characters that emoji are made of; the checks read past them.
+_IN_EMOJI = "\u200d\ufe0f"
+
+
+def _unseen(text: str) -> bool:
+    """Control, invisible, line-separator and text-direction characters (but newline and
+    tab): text he can't see, or sees in another order than the reader does."""
+    return any(
+        unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp", "Cn", "Co", "Cs")
+        for c in text
+        if c not in "\n\t" + _IN_EMOJI
+    )
 
 
 class PublishParams(_Params):
@@ -294,7 +302,7 @@ class PublishParams(_Params):
     def _publishable(self) -> Self:
         if (self.kind == "episode") != (self.episode is not None):
             raise ValueError("an episode post has an episode number, and no other post does")
-        if _UNSEEN.search(self.text) or _UNSEEN.search(self.first_comment or ""):
+        if _unseen(self.text) or _unseen(self.first_comment or ""):
             raise ValueError("control, zero-width or text-direction characters can't be reviewed")
         return self
 

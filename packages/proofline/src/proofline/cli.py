@@ -374,7 +374,8 @@ def worker() -> None:
     deps = _deps_or_exit()
     try:
         settings = admin_worker.WorkerSettings.from_env()
-        os.environ.setdefault(LOGS_ENV, settings.db_url)
+        if not os.environ.get(LOGS_ENV, "").strip():
+            os.environ[LOGS_ENV] = settings.db_url
         wire, rows, judge_log = build_wiring(deps)
     except (admin_worker.WorkerConfigError, ToolError, ValueError, OSError) as exc:
         typer.echo(f"error: {exc}", err=True)

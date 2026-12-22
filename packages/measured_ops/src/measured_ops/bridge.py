@@ -181,7 +181,9 @@ class Bridge:
         except TimeoutError:
             self._stopped(job, f"timed out after {self.run_timeout_s:g} s")
         except Exception as exc:
-            self._stopped(job, type(exc).__name__)
+            # `showable`: an error that says what to do and holds no text from the draft.
+            shown = getattr(exc, "showable", False)
+            self._stopped(job, str(exc) if shown else type(exc).__name__)
             log.error("bridge: run %s stopped (%s)", thread_id, where(exc))
 
     def _stopped(self, job: Job, why: str) -> None:

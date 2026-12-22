@@ -36,11 +36,18 @@ class Channel(_Model):
     platform: Platform
     connector: Connector = "manual"
     personal: bool = Field(
-        default=False, description="His own profile: business offers don't go here."
+        default=False,
+        description="His own profile: business offers don't go here. LinkedIn channels say it.",
     )
     channel_id_env: str | None = Field(
         default=None, pattern=ENV_NAME, description="Env var with the channel's id in Buffer."
     )
+
+    @model_validator(mode="after")
+    def _says_whose(self) -> Self:
+        if self.platform == "linkedin" and "personal" not in self.model_fields_set:
+            raise ValueError("a linkedin channel says personal = true or false")
+        return self
 
 
 class Author(_Model):
