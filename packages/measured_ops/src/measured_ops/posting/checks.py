@@ -35,7 +35,7 @@ class PostCheck(BaseModel):
 def _all_text(params: PublishParams) -> str:
     """What the checks read: without the invisible characters an emoji may contain, so
     none of them can split a word or a figure."""
-    text = "\n\n".join(t for t in (params.text, params.first_comment) if t)
+    text = "\n\n".join(t for t in (params.title, params.text, params.first_comment) if t)
     return "".join(c for c in text if unicodedata.category(c) != "Cf")
 
 
@@ -414,19 +414,34 @@ def check_channel(params: PublishParams, facts: PostingFacts) -> PostCheck:
 
 # Buffer's help center: MP4, up to 200 MB on LinkedIn. The other platforms allow more.
 VIDEO_MAX = 200_000_000
+# What Buffer sends without his phone. Outside it, Buffer leaves the post as a reminder.
+_SHAPE = {
+    "tiktok": "On TikTok: 3 seconds to 10 minutes.",
+    "reels": "On Instagram: vertical, 5 seconds to 15 minutes.",
+    "youtube": "On YouTube: vertical (1080 x 1920) or square, 3 minutes at most.",
+}
 
 
 def check_video(params: PublishParams, facts: PostingFacts) -> PostCheck:
     """Only what the file's size and the channel say. What is in it is his to watch."""
+    platform = facts.channel(params.channel).platform
     if params.video is None:
+        if platform in _SHAPE:
+            return PostCheck(id="video", level="hold", note="This channel needs a video.")
         return PostCheck(id="video", level="ok", note="No video.")
-    if facts.channel(params.channel).platform == "email":
+    if platform == "youtube" and not params.title:
+        return PostCheck(id="video", level="hold", note="A YouTube video needs a title.")
+    if platform == "youtube" and re.search("[<>]", params.text):
+        return PostCheck(id="video", level="hold", note="YouTube refuses < and > in the text.")
+    if platform == "email":
         return PostCheck(id="video", level="hold", note="An email can't carry a video.")
     size = megabytes(params.video.size)
     if params.video.size > VIDEO_MAX:
         note = f"{size}, over the {megabytes(VIDEO_MAX)} limit."
         return PostCheck(id="video", level="hold", note=note)
     note = f"{size}. Nothing here checks what is in it: watch it before you approve."
+    if platform in _SHAPE:
+        note += f" {_SHAPE[platform]}"
     return PostCheck(id="video", level="warn", note=note)
 
 

@@ -42,6 +42,7 @@ class Publisher(Protocol):
         text: str,
         first_comment: str | None,
         video_url: str | None = None,
+        title: str | None = None,
     ) -> PublishedRef:
         """Publish once. `PublishRejectedError` and `PublishNotSentError` promise that
         nothing went out; any other error means it might have."""
@@ -67,6 +68,7 @@ class ManualPublisher:
         text: str,
         first_comment: str | None,
         video_url: str | None = None,
+        title: str | None = None,
     ) -> PublishedRef:
         also = " Add the first comment too." if first_comment else ""
         return PublishedRef(

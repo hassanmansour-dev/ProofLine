@@ -20,6 +20,10 @@ opened from the build environment, and nothing here has run against the real API
   that returns an asset id; the upload call isn't documented where it could be read, so this
   has to be changed before that date.
 
+- TikTok needs nothing more. An Instagram post says its `type` (post, reel, story) and
+  `shouldShareToFeed`; a YouTube one its `title` and `categoryId` (27 is Education), and
+  `type` is short unless it says regularVideo.
+
 The guides call `text`, `channelId` and `schedulingType` required and `assets` optional.
 
 Not confirmed: whether `needsApproval`, marked required in the reference but left out of
@@ -46,6 +50,7 @@ from measured_ops.tools.errors import ToolConfigError, ToolError, ToolUnavailabl
 URL = "https://api.buffer.com"
 PAGE = 20
 MAX_PAGES = 5  # newest first: a retry looks for a post made moments ago
+EDUCATION = "27"  # YouTube's category id
 LIVE = ["sent", "sending", "scheduled", "needs_approval"]
 # Refused before anything ran: Buffer's documented codes and GraphQL servers' usual ones.
 REFUSED_CODES = frozenset(
@@ -93,6 +98,7 @@ class BufferPublisher:
         organization_id: str,
         channel_ids: Mapping[str, str],
         *,
+        platforms: Mapping[str, str] | None = None,
         first_comment_on: frozenset[str] = frozenset(),
         transport: httpx.AsyncBaseTransport | None = None,
         timeout_s: float = 20.0,
@@ -100,6 +106,7 @@ class BufferPublisher:
         self._key = api_key
         self._organization_id = organization_id
         self._channel_ids = dict(channel_ids)
+        self._platforms = dict(platforms or {})
         self._first_comment_on = first_comment_on  # the LinkedIn channels
         self._transport = transport
         self._timeout_s = timeout_s
@@ -179,6 +186,7 @@ class BufferPublisher:
         text: str,
         first_comment: str | None,
         video_url: str | None = None,
+        title: str | None = None,
     ) -> PublishedRef:
         post: dict[str, Any] = {
             "text": text,
@@ -190,6 +198,12 @@ class BufferPublisher:
         if video_url:
             post["assets"] = [{"video": {"url": video_url}}]
             note = "Buffer has it and is preparing the video. Look at the channel in a few minutes."
+        platform = self._platforms.get(channel)
+        if platform == "reels":
+            post["metadata"] = {"instagram": {"type": "reel", "shouldShareToFeed": True}}
+        elif platform == "youtube":
+            video = {"title": title, "categoryId": EDUCATION, "privacy": "public"}
+            post["metadata"] = {"youtube": {**video, "madeForKids": False}}
         if first_comment and channel in self._first_comment_on:
             post["metadata"] = {"linkedin": {"firstComment": first_comment}}
             note += " Check that the first comment is there."
@@ -204,7 +218,8 @@ class BufferPublisher:
                 f"buffer: no answer ({type(exc).__name__}), the post may have gone out"
             ) from None
         return PublishedRef(
-            self._published(response, (text, first_comment or "", video_url or "")), note=note
+            self._published(response, (text, first_comment or "", video_url or "", title or "")),
+            note=note,
         )
 
     def _published(self, response: httpx.Response, private: tuple[str, ...]) -> str:
@@ -267,7 +282,7 @@ def buffer_channels(
     env: Mapping[str, str] | None = None, *, transport: httpx.BaseTransport | None = None
 ) -> list[str]:
     """One line per channel the key can post to: what the config's variables need. Read only.
-    Empty without a key. Used while Buffer is being set up."""
+    Empty without a key. The worker logs it when it starts."""
     values = os.environ if env is None else env
     key = values.get("BUFFER_API_KEY", "").strip()
     if not key:
@@ -341,6 +356,7 @@ def buffer_from_env(
         need(facts.buffer.api_key_env),
         need(facts.buffer.organization_id_env),
         {alias: need(c.channel_id_env or "") for alias, c in channels.items()},
+        platforms={alias: c.platform for alias, c in channels.items()},
         first_comment_on=frozenset(
             a
             for a, c in channels.items()

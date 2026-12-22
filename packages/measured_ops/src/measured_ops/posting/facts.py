@@ -24,7 +24,7 @@ from measured_ops.tools.errors import ScopeError, ToolConfigError
 
 DEMO_POSTING = "posting.demo.toml"
 
-Platform = Literal["linkedin", "tiktok", "reels", "email"]
+Platform = Literal["linkedin", "tiktok", "reels", "youtube", "email"]
 Connector = Literal["manual", "buffer"]
 
 
@@ -110,6 +110,7 @@ DEFAULT_LIMITS: dict[Platform, Limits] = {
     "linkedin": Limits(characters=3000, hashtags=3),
     "tiktok": Limits(characters=2200, hashtags=5),
     "reels": Limits(characters=2200, hashtags=10),
+    "youtube": Limits(characters=5000, hashtags=5),
 }
 
 

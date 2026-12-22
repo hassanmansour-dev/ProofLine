@@ -113,7 +113,7 @@ packages/measured_ops/      Measured Ops (ADR-0014): supervisor side, NEVER impo
     bridge.py       jobs → runs → approvals → decisions → Inbox.decide (ADR-0024)
     admin_worker.py the one process behind /admin (`proofline worker`; docs/ADMIN_WORKER.md)
     posting/        publish_post (ADR-0025): checks, connectors, at-most-once executor;
-                    media.py: a post's video, by a link the worker only reads (ADR-0027)
+                    media.py: a post's video, by a link the worker only reads (ADR-0027, 0028)
     inbox/          approval inbox (C4, ADR-0017): service.py (list/decide, background
                     revisions C8), web.py (FastAPI, passphrase sign-in), server.py (serve(agents)),
                     __main__.py (hash | seed | serve); `inbox` extra

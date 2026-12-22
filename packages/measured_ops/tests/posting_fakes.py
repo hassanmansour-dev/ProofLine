@@ -79,6 +79,7 @@ class FakeService:
         text: str,
         first_comment: str | None,
         video_url: str | None = None,
+        title: str | None = None,
     ) -> PublishedRef:
         self.calls.append("publish")
         self.videos.append(video_url)

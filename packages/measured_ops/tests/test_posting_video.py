@@ -17,6 +17,7 @@ from pydantic import ValidationError
 from measured_ops.posting import PublishExecutor, PublishNotSentError
 from measured_ops.posting.attempts import FileAttempts
 from measured_ops.posting.buffer import buffer_from_env
+from measured_ops.posting.checks import check_statistic, check_video
 from measured_ops.posting.media import NoVideoLinks, PgVideoLinks, video_links_from_env
 from measured_ops.tools.errors import ToolConfigError
 from measured_ops.tools.specs import PUBLISH_POST, PostVideo
@@ -84,6 +85,64 @@ async def test_buffer_gets_the_link_as_the_one_asset() -> None:
     assert "metadata" not in seen[0]
     assert "by hand" in ref.note
     assert "token" not in ref.note
+
+
+@pytest.mark.parametrize(
+    ("alias", "metadata"),
+    [
+        ("tiktok", None),
+        ("reels", {"instagram": {"type": "reel", "shouldShareToFeed": True}}),
+        (
+            "youtube",
+            {
+                "youtube": {
+                    "title": "A gate",
+                    "categoryId": "27",
+                    "privacy": "public",
+                    "madeForKids": False,
+                }
+            },
+        ),
+    ],
+)
+async def test_each_platform_gets_what_it_asks_for(alias: str, metadata: Any) -> None:
+    seen: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content)["variables"]["input"])
+        done = {"__typename": "PostActionSuccess", "post": {"id": "b1"}}
+        return httpx.Response(200, json={"data": {"createPost": done}})
+
+    env = {"BUFFER_API_KEY": "k", "BUFFER_ORGANIZATION_ID": "o", "DEMO_CHANNEL_ID": "c"}
+    channels = facts().model_dump()["channels"]
+    channels[alias].update(connector="buffer", channel_id_env="DEMO_CHANNEL_ID")
+    config = facts(channels=channels, buffer={"enabled": True})
+    buffer = buffer_from_env(config, env, transport=httpx.MockTransport(handler))
+    await buffer.publish("k", alias, TEXT, None, LINK, "A gate")
+    assert seen[0].get("metadata") == metadata
+    assert seen[0]["assets"] == [{"video": {"url": LINK}}]
+
+
+@pytest.mark.parametrize(
+    ("change", "level"),
+    [
+        ({"channel": "tiktok"}, "hold"),
+        ({"channel": "tiktok", "video": VIDEO}, "warn"),
+        ({"channel": "youtube", "video": VIDEO}, "hold"),
+        ({"channel": "youtube", "video": VIDEO, "title": "A gate"}, "warn"),
+        ({"channel": "youtube", "video": VIDEO, "title": "A gate", "text": "a > b"}, "hold"),
+    ],
+)
+def test_a_video_channel_needs_a_video_and_youtube_a_title(change: Any, level: str) -> None:
+    assert check_video(post(**change), facts()).level == level
+
+
+def test_the_title_is_read_and_checked_like_the_text() -> None:
+    p = post(channel="youtube", video=VIDEO, title="Why 48% of teams fail")
+    assert "- Title: Why 48% of teams fail" in PUBLISH_POST.preview(p)
+    assert check_statistic(p, facts()).level == "hold"
+    with pytest.raises(ValidationError):
+        post(title="a <b>")
 
 
 async def test_only_the_worker_can_reach_a_video() -> None:

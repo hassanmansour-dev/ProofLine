@@ -25,8 +25,8 @@ log = logging.getLogger("proofline.worker")
 
 
 def log_buffer_channels() -> None:
-    """While Buffer is being set up (a key, no channel on it yet), say which ids to use. It
-    never stops the start: posts are still made by hand."""
+    """With a Buffer key, say which channels it reaches and their ids, for the config's
+    variables. It never stops the start."""
     try:
         for line in buffer_channels():
             log.info("buffer: %s", line)
@@ -37,7 +37,7 @@ def log_buffer_channels() -> None:
 def build_wiring(deps: Deps) -> tuple[Wire, list[AgentRow], JudgeLog]:
     """Reads and checks the config now, so a mistake stops the start and not a run."""
     facts = posting_facts_from_env()
-    if facts is not None and "buffer" not in facts.connectors().values():
+    if facts is not None:
         log_buffer_channels()
     tools = tools_config_from_env()
     plan = plan_config_from_env()
