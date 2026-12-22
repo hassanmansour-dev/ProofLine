@@ -52,6 +52,7 @@ from measured_ops.ops_store import (
 )
 from measured_ops.policy import ApprovalPolicy, load_policy
 from measured_ops.prices import load_model_prices
+from measured_ops.spend import PostgresSpendLog
 from measured_ops.supervisor import build_supervisor
 from measured_ops.surface import ENV as SURFACE_ENV
 from measured_ops.surface import approval_surface
@@ -189,6 +190,8 @@ async def _session(
                 return
         async with open_store(url) as store, open_checkpointer(url) as saver:
             await store.register(rows)
+            spend = PostgresSpendLog(url)
+            await asyncio.to_thread(spend.setup)
             wiring = wire(store)
             graph = build_supervisor(
                 wiring.agents,
@@ -198,6 +201,7 @@ async def _session(
                 budget=settings.budget,
                 prices=settings.prices,
                 kill_switch=switch,
+                spend=spend,
             ).compile(checkpointer=saver)
             inbox = Inbox(
                 graph,
@@ -208,7 +212,12 @@ async def _session(
                 kill_switch=switch,
             )
             bridge = Bridge(
-                inbox, store, kill_switch=switch, prices=settings.prices, checks=wiring.checks
+                inbox,
+                store,
+                kill_switch=switch,
+                prices=settings.prices,
+                checks=wiring.checks,
+                spend=spend,
             )
             log.info("worker: ready, %d agent(s)", len(wiring.agents))
             plans = any(a.name == ORCHESTRATOR for a in wiring.agents)

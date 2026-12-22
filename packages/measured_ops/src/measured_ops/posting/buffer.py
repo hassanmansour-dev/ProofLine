@@ -15,8 +15,10 @@ opened from the build environment, and nothing here has run against the real API
 - there is no idempotency key, and the docs say to look for the post before a retry;
 - error codes UNAUTHORIZED, FORBIDDEN, NOT_FOUND, UNEXPECTED, RATE_LIMIT_EXCEEDED.
 
-Not confirmed: that `assets` and `needsApproval`, marked required in the reference but left
-out of every example, can be left out; what a plan without first comments does with one;
+The guides call `text`, `channelId` and `schedulingType` required and `assets` optional.
+
+Not confirmed: whether `needsApproval`, marked required in the reference but left out of
+every example, can be left out; what a plan without first comments does with one;
 whether Buffer changes the text it stores (it may shorten links), which would hide a post from
 `find`. The attempt record covers that last one: an unfound attempt is never sent again.
 """

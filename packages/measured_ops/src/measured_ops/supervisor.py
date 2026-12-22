@@ -54,14 +54,16 @@ import logging
 import os
 from collections.abc import Awaitable, Callable, Hashable, Mapping, Sequence
 from contextlib import nullcontext
+from functools import partial
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
+from langgraph.config import get_config
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import RetryPolicy, interrupt
 from pydantic import AfterValidator
 
-from measured_evals import EvalScores, evaluate
+from measured_evals import EvalScores, Usage, evaluate
 from measured_evals.budget import Budget, BudgetExceeded, check_budget
 from measured_evals.checks import TARGET_CHECKS
 from measured_evals.cost import Prices
@@ -78,6 +80,7 @@ from measured_ops.contracts import AgentResult, ApprovalDecision, OpsState, Pend
 from measured_ops.killswitch import KillSwitch
 from measured_ops.policy import ApprovalPolicy
 from measured_ops.prices import load_model_prices
+from measured_ops.spend import SpendLog
 from measured_ops.tools.errors import ScopeError, ToolConfigError, ToolUnavailableError
 from measured_ops.tools.executors import Executors, execute_action
 from measured_ops.tools.specs import ASSIGN_TASK, ORCHESTRATOR, SPECS
@@ -252,6 +255,7 @@ def build_supervisor(
     budget: Budget | _FromEnv | None = FROM_ENV,
     prices: Prices | None = None,
     kill_switch: KillSwitch | None = None,
+    spend: SpendLog | None = None,
 ) -> SupervisorGraph:
     """Wire the supervisor. Compiles and checks every agent's graph now, so a broken
     agent fails at startup, not mid-run. Compile the result with a checkpointer from
@@ -271,7 +275,8 @@ def build_supervisor(
     every runner gets it without wiring; `budget=None` opts out. `prices` default to
     `MEASURED_OPS_PRICES_PATH`, else the bundled demo table. A run that crosses a cap ends
     with a failed `AgentResult` and its spend recorded, so it can't be resumed into more. `kill_switch` defaults to
-    `KillSwitch.from_env()`: every supervisor honours it."""
+    `KillSwitch.from_env()`: every supervisor honours it. `spend` keeps what a pass that is
+    cut off spent, so starting it again counts it; without one, that spend is only logged."""
     context: Mapping[str, object] = dict(eval_context or {})
     switch = kill_switch or KillSwitch.from_env()
     run_budget = budget_from_env() if isinstance(budget, _FromEnv) else budget
@@ -313,13 +318,20 @@ def build_supervisor(
         # KillSwitchEngaged: nothing runs, the run stays resumable. In a thread: the switch
         # may be a row in the database (ADR-0024).
         await asyncio.to_thread(switch.check)
-        prior = state.get("usage") or []
+        thread_id = str((get_config().get("configurable") or {}).get("thread_id") or "")
+        pass_ = len(state.get("results") or [])
+        lost: list[Usage] = []
+        if spend is not None:  # raises if it can't be read: no spending on an unknown total
+            await asyncio.to_thread(spend.forget_before, thread_id, pass_)
+            lost = await asyncio.to_thread(spend.lost, thread_id, pass_)
+        prior = [*(state.get("usage") or []), *lost]
         if run_budget is not None:
             try:
                 check_budget(run_budget, prior, run_prices)  # before the agent runs
             except BudgetExceeded as exc:
-                return {"results": [over_budget(task, agent.name, exc)], "usage": []}
-        with collect_usage(agent.name) as usage:
+                return {"results": [over_budget(task, agent.name, exc)], "usage": lost}
+        record = None if spend is None else partial(spend.add, thread_id, pass_)
+        with collect_usage(agent.name, record) as usage:
             guard = (
                 guard_budget(run_budget, run_prices, prior, usage) if run_budget else nullcontext()
             )
@@ -332,9 +344,13 @@ def build_supervisor(
                 # The run ends here, as a failed result with this pass's spend recorded:
                 # raising would lose the state update, and every Retry would then start
                 # from a fresh allowance (review B2).
-                return {"results": [over_budget(task, agent.name, exc)], "usage": usage.calls()}
+                return {
+                    "results": [over_budget(task, agent.name, exc)],
+                    "usage": [*lost, *usage.calls()],
+                }
             except BaseException:  # incl. cancellation (an inbox revision's timeout)
-                # the run's spend is lost with the state update: keep it in the log
+                # The state update is lost, and this pass's spend with it: `spend` has it for
+                # the next try, and the log says it.
                 per_model: dict[str, int] = {}
                 for u in usage.calls():
                     per_model[u.model] = per_model.get(u.model, 0) + u.tokens
@@ -352,7 +368,7 @@ def build_supervisor(
             result.status,
             len(result.actions),
         )
-        return {"results": [result], "usage": usage.calls()}
+        return {"results": [result], "usage": [*lost, *usage.calls()]}
 
     async def evaluate_actions(state: OpsState) -> dict[str, Any]:
         proposed = len(state["results"][-1].actions)

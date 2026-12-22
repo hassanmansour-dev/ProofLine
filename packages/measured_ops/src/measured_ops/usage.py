@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import logging
 import threading
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any
@@ -76,9 +76,10 @@ class UsageCollector(BaseCallbackHandler):
 
     run_inline = True  # record in the caller's thread; no executor hop
 
-    def __init__(self, agent: str) -> None:
+    def __init__(self, agent: str, record: Callable[[Usage], None] | None = None) -> None:
         super().__init__()
         self.agent = agent
+        self._record = record
         self._lock = threading.Lock()
         self._models: dict[UUID, str] = {}
         self._calls: list[Usage] = []
@@ -115,10 +116,7 @@ class UsageCollector(BaseCallbackHandler):
                 "usage: a model call by %s reported no usage; counted as one unpriced call",
                 self.agent,
             )
-            with self._lock:
-                self._calls.append(
-                    Usage(agent=self.agent, model=UNKNOWN_MODEL, input_tokens=0, output_tokens=0)
-                )
+            self._add(Usage(agent=self.agent, model=UNKNOWN_MODEL, input_tokens=0, output_tokens=0))
             return
         model = (
             message.response_metadata.get("model_name")
@@ -127,8 +125,17 @@ class UsageCollector(BaseCallbackHandler):
             or UNKNOWN_MODEL
         )
         usage = usage_from_langchain(self.agent, str(model), dict(message.usage_metadata))
+        self._add(usage)
+
+    def _add(self, usage: Usage) -> None:
         with self._lock:
             self._calls.append(usage)
+        if self._record is None:
+            return
+        try:
+            self._record(usage)
+        except Exception as exc:  # still counted in this pass; missing only if it is cut off
+            log.error("usage: a call by %s was not recorded (%s)", self.agent, type(exc).__name__)
 
     def calls(self) -> list[Usage]:
         """One `Usage` per model call, in order. Not summed: some prices depend on each
@@ -142,9 +149,12 @@ register_configure_hook(_current, inheritable=True)  # once, at import
 
 
 @contextmanager
-def collect_usage(agent: str) -> Iterator[UsageCollector]:
-    """Count every chat model call made inside the block (and its tasks) for `agent`."""
-    collector = UsageCollector(agent)
+def collect_usage(
+    agent: str, record: Callable[[Usage], None] | None = None
+) -> Iterator[UsageCollector]:
+    """Count every chat model call made inside the block (and its tasks) for `agent`.
+    `record` also gets each one as it ends, to keep it somewhere that outlives the block."""
+    collector = UsageCollector(agent, record)
     token = _current.set(collector)
     try:
         yield collector

@@ -17,12 +17,13 @@ checkpoint and writes what follows, so a crash at any point is repaired by the n
 - One agent run at a time, like the inbox's revisions: spend stays easy to follow.
 - The kill switch stops claiming, continuing and approving. Rejections still go through,
   because they run nothing; one with feedback waits, since it would start a revision.
-  An agent at work is cancelled within two passes and starts over later. A write in progress finishes: half
+  An agent at work is cancelled within two passes and starts over later. A write in
+  progress finishes: half
   a write is worse than one more.
 - A run that stops (error, timeout, restart) is continued by itself, with a longer wait each
   time, until it has been started `MAX_TRIES` times without getting anywhere. Then it is
-  marked failed. An agent's pass gets fewer (`MAX_AGENT_TRIES`): what a stopped pass spent
-  isn't in the run's budget, so every new try can cost up to the whole cap again. Starts
+  marked failed. An agent's pass gets fewer (`MAX_AGENT_TRIES`), because every try pays for
+  its calls again. What a stopped pass spent counts against the run's cap (`spend`). Starts
   are counted in the database, so a worker that keeps crashing can't spend without end.
   Executors read before they write, so continuing is safe.
 - One worker per database (`WorkerLock`).
@@ -44,6 +45,7 @@ from measured_ops.contracts import OpsState, PendingAction, Task, initial_ops_st
 from measured_ops.inbox.service import AlreadyDecided, Inbox, Refused, run_config
 from measured_ops.killswitch import KillSwitch, KillSwitchEngaged
 from measured_ops.ops_store import Job, OpsStore, RunUpdate, is_connection_error, payload_hash
+from measured_ops.spend import SpendLog
 from measured_ops.supervisor import task_revision
 
 log = logging.getLogger("measured_ops.bridge")
@@ -76,6 +78,7 @@ class Bridge:
         kill_switch: KillSwitch,
         prices: Prices,
         checks: ActionChecks = no_checks,
+        spend: SpendLog | None = None,
         run_timeout_s: float = 600.0,
         backoff_s: float = BACKOFF_S,
     ) -> None:
@@ -84,6 +87,7 @@ class Bridge:
         self.kill_switch = kill_switch
         self.prices = prices
         self.checks = checks
+        self.spend = spend
         self.run_timeout_s = run_timeout_s
         self._active: dict[str, asyncio.Task[None]] = {}  # thread → its run in this process
         self.backoff_s = backoff_s
@@ -202,6 +206,11 @@ class Bridge:
         if values.get("task") is None:  # stopped before its first checkpoint
             await self._continue(job, values, self._first_input(job), MAX_AGENT_TRIES)
             return
+        if self.spend is not None and "call_agent" in snap.next:  # a pass that was cut off
+            lost = await asyncio.to_thread(
+                self.spend.lost, thread_id, len(values.get("results") or [])
+            )
+            values = {**values, "usage": [*(values.get("usage") or []), *lost]}
         await self._mirror(job, values)
         if snap.next == ("gate",) and snap.interrupts:
             await self._at_the_gate(job, values, snap.interrupts[0])
