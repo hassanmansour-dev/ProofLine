@@ -22,6 +22,7 @@ import os
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any, Literal, Protocol
 from uuid import NAMESPACE_URL, UUID, uuid5
 
@@ -77,6 +78,9 @@ class RecordedDecision:
     approved: bool
     feedback: str | None
     payload_hash: str
+    cancelled: bool = False  # he stopped it after his yes, or it was too late to send
+    at: datetime | None = None
+    taken: bool = False  # the worker started on it: it may have run already
 
 
 @dataclass(frozen=True)
@@ -100,6 +104,25 @@ class AgentRow:
     kind: AgentKind
     model: str | None = None
     tools: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class TicketRow:
+    key: str
+    summary: str
+    state: Literal["waiting", "problem", "queued"]
+    note: str | None = None
+
+
+@dataclass(frozen=True)
+class UntoldPost:
+    id: str
+    jira_key: str
+    channel: str
+    connector: str
+    external_id: str | None
+    url: str | None
+    posted_at: datetime
 
 
 class OpsStore(Protocol):
@@ -132,6 +155,10 @@ class OpsStore(Protocol):
     ) -> None: ...
 
     async def decision(self, action_id: str) -> RecordedDecision | None: ...
+
+    async def take(self, action_id: str) -> bool: ...
+
+    async def scheduled(self) -> dict[str, str]: ...
 
     async def settle(
         self, action_id: str, state: ApprovalState, outcome: Mapping[str, Any] | None = None
@@ -343,10 +370,32 @@ class PgOpsStore:
 
     async def decision(self, action_id: str) -> RecordedDecision | None:
         row = await self._one(
-            "select approved, feedback, payload_hash from ops.decisions where approval_id = %s",
+            "select d.approved, d.feedback, d.payload_hash, a.state = 'withdrawn', d.decided_at,"
+            " a.state = 'resumed'"
+            " from ops.decisions d join ops.approvals a on a.id = d.approval_id"
+            " where d.approval_id = %s",
             (UUID(action_id),),
         )
-        return None if row is None else RecordedDecision(row[0], row[1], row[2])
+        return None if row is None else RecordedDecision(*row)
+
+    async def take(self, action_id: str) -> bool:
+        """Claim an approved action right before it runs. False: he cancelled it first. After
+        this he can't, so what runs is what he still wants."""
+        row = await self._one(
+            "update ops.approvals set state = 'resumed' where id = %s"
+            " and state in ('waiting', 'resumed') returning 1",
+            (UUID(action_id),),
+        )
+        return row is not None
+
+    async def scheduled(self) -> dict[str, str]:
+        """Approved posts waiting for their time: action id → that time."""
+        rows = await self._all(
+            "select a.id, a.params ->> 'post_at' from ops.approvals a"
+            " join ops.decisions d on d.approval_id = a.id and d.approved"
+            " where a.state = 'waiting' and a.params ->> 'post_at' is not null"
+        )
+        return {r[0].hex: r[1] for r in rows}
 
     async def settle(
         self, action_id: str, state: ApprovalState, outcome: Mapping[str, Any] | None = None
@@ -413,6 +462,85 @@ class PgOpsStore:
                 " and not exists (select 1 from ops.runs r where r.thread_id = c.thread_id)",
             )
         return int(row[0])
+
+    # ---- posts from tickets, and stored videos (ADR-0029) --------------------------------
+
+    async def ticket_posts(self, jira_key: str) -> dict[str, str]:
+        """Channel → "posted" (or handed over to post) or "open", for this ticket's jobs. A
+        channel whose jobs all ended without a post isn't here."""
+        rows = await self._all(
+            "select j.inputs ->> 'channel', bool_or(p.id is not null),"
+            " bool_or(j.state in ('queued', 'running', 'waiting')) from ops.jobs j"
+            " left join ops.runs r on r.job_id = j.id left join ops.approvals a on a.run_id = r.id"
+            " left join ops.posts p on p.approval_id = a.id"
+            " where j.jira_key = %s and j.inputs ? 'channel' group by 1",
+            (jira_key,),
+        )
+        return {r[0]: "posted" if r[1] else "open" for r in rows if r[1] or r[2]}
+
+    async def show_tickets(self, tickets: Sequence[TicketRow]) -> None:
+        """What /admin says about each ticket. The ones no longer listed go."""
+        async with self._pool.connection() as conn, conn.transaction():
+            await conn.execute(
+                "delete from ops.tickets where jira_key <> all(%s)", ([t.key for t in tickets],)
+            )
+            for t in tickets:
+                await conn.execute(
+                    "insert into ops.tickets (jira_key, summary, state, note)"
+                    " values (%s, %s, %s, %s) on conflict (jira_key) do update set"
+                    " summary = excluded.summary, state = excluded.state, note = excluded.note,"
+                    " updated_at = now()",
+                    (t.key, t.summary[:300], t.state, t.note[:500] if t.note else None),
+                )
+
+    async def untold_posts(self) -> list[UntoldPost]:
+        """Posts that are out and whose ticket hasn't been told."""
+        rows = await self._all(
+            "select id, jira_key, channel, connector, external_id, url, posted_at from ops.posts"
+            " where jira_key is not null and posted_at is not null and noted_at is null"
+            " order by posted_at limit 20"
+        )
+        return [UntoldPost(r[0].hex, *r[1:]) for r in rows]
+
+    async def told(self, post_id: str, url: str | None) -> None:
+        await self._run(
+            "update ops.posts set noted_at = now(), url = coalesce(url, %s) where id = %s",
+            (url, UUID(post_id)),
+        )
+
+    async def has_media(self, path: str) -> bool:
+        row = await self._one(
+            "select 1 from ops.media where path = %s and expires_at > now() + interval '28 days'",
+            (path,),
+        )
+        return row is not None
+
+    async def add_media(self, path: str, name: str, size: int, link: str, days: int) -> None:
+        """A stored video and its link. An older link to the same file is replaced."""
+        async with self._pool.connection() as conn, conn.transaction():
+            await conn.execute("delete from ops.media where path = %s", (path,))
+            await conn.execute(
+                "insert into ops.media (path, name, size, link, expires_at)"
+                " values (%s, %s, %s, %s, now() + make_interval(days => %s))",
+                (path, name, size, link, days),
+            )
+
+    async def media_in_use(self) -> set[str]:
+        """Videos something still needs: an open job, one that ended in the last day (Buffer
+        fetches the file after it says yes), or a post he makes by hand, for 30 days."""
+        rows = await self._all(
+            "select inputs -> 'video' ->> 'path' from ops.jobs"
+            " where inputs -> 'video' ->> 'path' is not null and (state in ('queued', 'running',"
+            " 'waiting') or updated_at > now() - interval '1 day')"
+            " union select a.params -> 'video' ->> 'path' from ops.posts p"
+            " join ops.approvals a on a.id = p.approval_id where p.posted_at is null"
+            " and p.created_at > now() - interval '30 days'"
+            " and a.params -> 'video' ->> 'path' is not null"
+        )
+        return {r[0] for r in rows}
+
+    async def forget_media(self, paths: Sequence[str]) -> None:
+        await self._run("delete from ops.media where path = any(%s)", (list(paths),))
 
     # ---- the orchestrator's queue (C6) --------------------------------------------------
 

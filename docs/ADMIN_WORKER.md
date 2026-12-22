@@ -15,6 +15,10 @@
 | `MEASURED_OPS_PRICES_PATH` | no | model prices; the demo table when unset |
 | `MEASURED_OPS_TOOLS_CONFIG` | no | ticket moves and calendar blocks |
 | `MEASURED_OPS_POSTING_CONFIG` | no | channels and pre-publish checks (ADR-0025) |
+| `MEASURED_OPS_INTAKE_CONFIG` | no | posts from Jira tickets with videos from Google Drive (ADR-0029) |
+| `JIRA_EMAIL`, `JIRA_API_TOKEN` | no | the intake's Jira account |
+| `GOOGLE_DRIVE_KEY` | no | a service account's JSON; the video folder is shared with it as a viewer |
+| `SUPABASE_PUBLISHABLE_KEY`, `OPS_STORAGE_PASSWORD` | no | the storage account that keeps a video until it is posted, then deletes it |
 | `MEASURED_OPS_PLAN_CONFIG` | no | plan blocks for the weekly plan (ADR-0026) |
 
 The judge log and the record of what was posted go to the same database
@@ -33,6 +37,23 @@ If a send may or may not have gone through, the worker stops and never sends it 
 itself. Look at the channel; if the post isn't there, run `python -m measured_ops.posting
 forget KEY` with the worker's settings and start a new job.
 
+## A post ticket
+
+Give the ticket the intake's label and write its description like this:
+
+```
+Platforms: LinkedIn, TikTok
+Post at: 2027-01-05 09:00
+Video: episode 4.mp4
+Title: only YouTube shows it
+Caption:
+Everything from here on, word for word.
+```
+
+`Post at` can be left out: the post goes out after the yes. `Video` is a file name in the
+folder, a Drive link, `none`, or `make it`, which waits for a file named after the ticket. A
+ticket that can't be used shows in `/admin` with the reason.
+
 ## Stop it
 
 - **Everything, now:** the switch in `/admin`, or `python -m measured_ops.worker kill
@@ -50,4 +71,5 @@ forget KEY` with the worker's settings and start a new job.
 | a run "stopped 5 times" | the same write failed five times, over about 20 minutes. The error's name is in the run |
 | a run "stopped 2 times" | the agent failed twice. It isn't tried again, because a pass that stops can have spent up to the run's cap |
 | "it could not be handled" | the run's saved state couldn't be read. Start a new job |
+| `its time passed while nothing ran` | the post was more than a day late, so it wasn't sent. Give the ticket a new time |
 | `the content changed after it was shown` | the approval didn't match what was waiting; nothing ran. Start a new job |

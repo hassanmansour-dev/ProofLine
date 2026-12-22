@@ -35,6 +35,7 @@ import asyncio
 import logging
 import time
 import traceback
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -54,6 +55,7 @@ MAX_TRIES = 5
 MAX_AGENT_TRIES = 2  # starts of a pass that calls models
 BACKOFF_S = 15.0  # then 4 times longer each time: 15 s, 1 min, 4 min, 16 min
 ERROR_MAX = 300
+LATE = timedelta(days=1)  # a dated post this late isn't sent any more
 PASTE_TYPES = frozenset({"approve_draft", "publish_post"})  # "manual" means he posts it
 
 
@@ -63,6 +65,12 @@ def where(exc: BaseException) -> str:
     frames = traceback.extract_tb(exc.__traceback__)
     place = f" at {Path(frames[-1].filename).name}:{frames[-1].lineno}" if frames else ""
     return f"{type(exc).__name__}{place}"
+
+
+def _due(action: PendingAction) -> datetime | None:
+    """The time a post was approved for."""
+    at = action.params.get("post_at")
+    return datetime.fromisoformat(at) if isinstance(at, str) else None
 
 
 async def no_checks(action: PendingAction) -> list[dict[str, Any]]:
@@ -279,6 +287,17 @@ class Bridge:
                 job, self._update("failed", values, error="the content changed after approval")
             )
             return
+        due = _due(action) if decision.approved else None
+        if due is not None and not decision.cancelled and not decision.taken:
+            now = datetime.now(UTC)
+            if now < due:
+                return
+            if now > max(due, decision.at or due) + LATE:
+                log.warning("bridge: action %s: its time passed a day ago, not sent", action.id)
+                await self.store.settle(
+                    action.id, "withdrawn", {"detail": "its time passed while nothing ran"}
+                )
+                return  # the next pass ends the run
         # The decision is safe in its row, so what can't happen now happens on a later pass.
         if (decision.approved or decision.feedback) and await self._killed():
             return
@@ -286,12 +305,15 @@ class Bridge:
         asked = [d.feedback for d in values.get("decisions") or [] if not d.approved]
         if self.busy and any([*asked, None if decision.approved else decision.feedback]):
             return
+        approved = decision.approved and not decision.cancelled
+        if approved and not await self.store.take(action.id):
+            return  # cancelled a moment ago: the next pass ends the run
         try:
             result = await self.inbox.decide(
                 job.thread_id,
                 interrupt_id=interrupt.id,
                 action_id=action.id,
-                approved=decision.approved,
+                approved=approved,
                 feedback=decision.feedback,
             )
         except AlreadyDecided:

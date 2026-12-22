@@ -85,7 +85,7 @@ def _post_settings(task: Task, channels: Mapping[str, str]) -> dict[str, Any] | 
         raise ValueError(f"task input 'channel' is not a configured channel: {channel!r}")
     optional = {
         k: task.inputs[k]
-        for k in ("language", "kind", "episode", "video", "title")
+        for k in ("language", "kind", "episode", "video", "title", "post_at")
         if k in task.inputs
     }
     try:
