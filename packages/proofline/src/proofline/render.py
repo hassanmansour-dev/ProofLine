@@ -8,7 +8,14 @@ from __future__ import annotations
 import re
 from xml.sax.saxutils import escape, quoteattr
 
-from proofline.schemas import Critique, Draft, Outline, ResearchNotes, Source
+from proofline.schemas import (
+    CITATION_RE,
+    Critique,
+    Draft,
+    Outline,
+    ResearchNotes,
+    Source,
+)
 
 
 def outline_block(outline: Outline) -> str:
@@ -86,13 +93,16 @@ _CITATION_MARKS = re.compile(r"\s*\[S\d+\]")
 
 
 def revision_text(preview: str) -> str:
-    """A rejected preview as the writer revises it: no `## Sources` sections (web titles
-    and URLs), no `[S1]` marks (ids from an earlier research pass)."""
+    """A rejected preview as the writer revises it: no `## Sources` or `## First comment`
+    sections (web titles and URLs), no `[S1]` marks (ids from an earlier research pass),
+    and no settings above a `publish_post`'s text (ADR-0025)."""
+    if preview.startswith("Post to "):
+        preview = preview[max(preview.find("\n## Text\n"), 0) :]
     kept: list[str] = []
     in_sources = False
     for line in preview.splitlines():
         if line.startswith("## "):
-            in_sources = line.strip().lower() == "## sources"
+            in_sources = line.strip().lower() in ("## sources", "## first comment")
         if not in_sources:
             kept.append(_CITATION_MARKS.sub("", line))
     return "\n".join(kept)
@@ -179,3 +189,64 @@ def approve_draft_preview(draft: Draft, notes: ResearchNotes, outline: Outline) 
         lesson_outline(outline),
     ]
     return "\n".join(sections).rstrip() + "\n"
+
+
+# ── publish_post (ADR-0025) ───────────────────────────────────────────────────
+# LinkedIn shows Markdown as typed, so a post is plain text. What these return is exactly
+# what goes out, and what Hassan reads before he approves it.
+
+PARAGRAPH_MAX = 280  # characters; a longer paragraph is split between sentences
+FIRST_COMMENT_MAX = 1250
+
+_MARKDOWN: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"^\s*(?:[-*_]\s*){3,}$", re.M), ""),  # rules
+    (re.compile(r"^\s*```.*$", re.M), ""),
+    (re.compile(r"^\s{0,3}#{1,6}\s+", re.M), ""),  # headings; a #hashtag stays
+    (re.compile(r"^\s*>\s?", re.M), ""),
+    (re.compile(r"^\s*[-*+]\s+", re.M), "\u2022 "),
+    (re.compile(r"!?\[([^\]\n]+)\]\((\S+?)\)"), r"\1 (\2)"),
+    (re.compile(r"(\*\*|__)(?=\S)(.+?)(?<=\S)\1"), r"\2"),
+    (re.compile(r"(?<![\w*])\*(?=[^\s*])([^*\n]+?)(?<=\S)\*(?![\w*])"), r"\1"),
+    (re.compile(r"(?<!\w)_(?=\S)([^_\n]+?)(?<=\S)_(?!\w)"), r"\1"),
+    (re.compile(r"`([^`\n]+)`"), r"\1"),
+)
+
+
+def plain_text(markdown: str) -> str:
+    """No Markdown syntax and no citation marks."""
+    text = re.sub(rf"[ \t]*(?:{CITATION_RE.pattern})", "", markdown)
+    for pattern, replacement in _MARKDOWN:
+        text = pattern.sub(replacement, text)
+    return text
+
+
+def _short_paragraphs(paragraph: str) -> list[str]:
+    if len(paragraph) <= PARAGRAPH_MAX or "\n" in paragraph:  # a list keeps its lines
+        return [paragraph]
+    out = [""]
+    for sentence in re.split(r"(?<=[.!?\u2026])\s+", paragraph):
+        if out[-1] and len(out[-1]) + len(sentence) >= PARAGRAPH_MAX:
+            out.append("")
+        out[-1] = f"{out[-1]} {sentence}".strip()
+    return out
+
+
+def post_text(draft: Draft) -> str:
+    """The LinkedIn post: hook, body, call to action, as plain short paragraphs."""
+    text = plain_text("\n\n".join([draft.hook, draft.body, draft.call_to_action]))
+    paragraphs = [p.strip() for p in re.split(r"\n\s*\n", text)]
+    return "\n\n".join(short for p in paragraphs if p for short in _short_paragraphs(p))
+
+
+def sources_comment(draft: Draft, notes: ResearchNotes) -> str | None:
+    """The cited sources' links, for the first comment. None when no link can be given.
+    Links only: a page's title is web text and stays out of a public post."""
+    cited = set(draft.cited_source_ids)
+    urls = [s.url for s in notes.sources if s.id in cited and s.url.startswith("https://")]
+    comment = ""
+    for n, url in enumerate(dict.fromkeys(urls)):
+        longer = f"Sources:\n{url}" if n == 0 else f"{comment}\n{url}"
+        if len(longer) > FIRST_COMMENT_MAX:
+            break
+        comment = longer
+    return comment or None

@@ -90,7 +90,8 @@ packages/proofline/         the content pipeline (becomes the content agent in C
     graph.py        build_graph() — wiring only, no business logic
     checkpointing.py  Checkpointer factory (memory | sqlite | postgres) + serde allowlist (C2)
     api.py          FastAPI create_app(): /health only (ADR-0014)
-    cli.py          Typer CLI: `proofline run --topic --audience`
+    cli.py          Typer CLI: `proofline run|propose|inbox|worker`
+    worker.py       build_wiring(): the agents, tools and checks `proofline worker` runs (ADR-0024)
   tests/            unit (fakes, no network) + live (marked)
 packages/measured_ops/      Measured Ops (ADR-0014): supervisor side, NEVER imports proofline
   src/measured_ops/
@@ -106,6 +107,11 @@ packages/measured_ops/      Measured Ops (ADR-0014): supervisor side, NEVER impo
     posted.py       posted marks for approved drafts: action id + time only (C8, ADR-0020)
     checkpoint.py   open_checkpointer(url): memory | sqlite | postgres, OpsState serde allowlist
     echo.py         EchoAgent: stub agent for the e2e test (injected, never imported by the supervisor)
+    planning/       orchestrator (C6, ADR-0026): PlanConfig, pure plan_week(), review draft,
+                    OrchestratorAgent, build_orchestrator(); demo config/plan.demo.toml
+    ops_store.py    the `ops` schema /admin shows; the worker's login can't write a decision
+    bridge.py       jobs → runs → approvals → decisions → Inbox.decide (ADR-0024)
+    admin_worker.py the one process behind /admin (`proofline worker`; docs/ADMIN_WORKER.md)
     inbox/          approval inbox (C4, ADR-0017): service.py (list/decide, background
                     revisions C8), web.py (FastAPI, passphrase sign-in), server.py (serve(agents)),
                     __main__.py (hash | seed | serve); `inbox` extra

@@ -23,8 +23,9 @@ import re
 import sys
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, tzinfo
+from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -53,7 +54,12 @@ from measured_ops.tools.errors import (
     ToolNotAllowedError,
     ToolUnavailableError,
 )
-from measured_ops.tools.executors import CalendarBlockExecutor, Executors, TriageExecutor
+from measured_ops.tools.executors import (
+    CalendarBlockExecutor,
+    Executor,
+    Executors,
+    TriageExecutor,
+)
 from measured_ops.tools.ports import CalendarEvent, JiraIssue, JiraTransition
 
 log = logging.getLogger("measured_ops.tools")
@@ -569,7 +575,7 @@ def build_executors(
     def client(server: str, allowed: frozenset[str]) -> McpToolClient:
         return McpToolClient(server, _target(config, server, servers), allowed, env=env)
 
-    executors: list[TriageExecutor | CalendarBlockExecutor] = []
+    executors: list[Executor] = []
     if config.jira:
         s = config.jira.server
         executors.append(
@@ -586,10 +592,18 @@ def build_executors(
                 McpCalendarWrites(client(s, config.write_tools(s)), config.calendar),
             )
         )
-    return Executors(executors, config.scope())
+    scope = config.scope()
+    if config.posting:  # ADR-0025: with or without Jira and a calendar
+        from measured_ops.posting import build_publish_executor, load_posting_facts
+
+        facts = load_posting_facts(Path(config.posting.config))
+        executors.append(build_publish_executor(facts, env=env))
+        scope = replace(scope, posting_channels=facts.connectors())
+    return Executors(executors, scope)
 
 
 def executors_from_env() -> Executors | None:
-    """Executors for `MEASURED_OPS_TOOLS_CONFIG`, or None when it's unset."""
+    """Executors for `MEASURED_OPS_TOOLS_CONFIG` and `MEASURED_OPS_POSTING_CONFIG`, or None
+    when both are unset."""
     config = tools_config_from_env()
     return None if config is None else build_executors(config)

@@ -34,6 +34,7 @@ from measured_ops.tools.specs import ToolScope
 
 DEMO_CONFIG = "tools.demo.toml"
 ENV_CONFIG = "MEASURED_OPS_TOOLS_CONFIG"
+ENV_POSTING = "MEASURED_OPS_POSTING_CONFIG"
 PYTHON = "{python}"  # in `command`: the interpreter running Measured Ops
 TOOL_NAME = r"^[A-Za-z0-9_.\-/]{1,128}$"
 ENV_NAME = r"^[A-Z_][A-Z0-9_]{0,63}$"
@@ -211,11 +212,18 @@ class CalendarConfig(_Model):
         return (self.tools.create_event,)
 
 
+class PostingSection(_Model):
+    """Where the posting config is (ADR-0025). Relative paths start at the tools config."""
+
+    config: str = Field(min_length=1)
+
+
 class ToolsConfig(_Model):
     version: Literal[1]
     servers: dict[str, ServerConfig] = Field(default_factory=dict)
     jira: JiraConfig | None = None
     calendar: CalendarConfig | None = None
+    posting: PostingSection | None = None
 
     @model_validator(mode="after")
     def _consistent(self) -> Self:
@@ -265,13 +273,27 @@ def load_tools_config(path: Path | None = None) -> ToolsConfig:
             raw = files("measured_ops").joinpath("config", DEMO_CONFIG).read_text("utf-8")
         else:
             raw = path.read_text(encoding="utf-8")
-        return ToolsConfig.model_validate(tomllib.loads(raw))
+        config = ToolsConfig.model_validate(tomllib.loads(raw))
+        if config.posting is None or path is None:
+            return config
+        return _with_posting(config, str(path.parent / config.posting.config))
     except (OSError, tomllib.TOMLDecodeError, ValueError) as exc:
         where = "the demo tools config" if path is None else f"tools config {path}"
         raise ToolConfigError(f"{where} is unusable: {exc}") from exc
 
 
+def _with_posting(config: ToolsConfig, path: str) -> ToolsConfig:
+    return config.model_copy(update={"posting": PostingSection(config=path)})
+
+
 def tools_config_from_env(env: Mapping[str, str] | None = None) -> ToolsConfig | None:
-    """The config `MEASURED_OPS_TOOLS_CONFIG` names, or None when it's unset (no tools)."""
-    raw = (os.environ if env is None else env).get(ENV_CONFIG, "").strip()
-    return load_tools_config(Path(raw)) if raw else None
+    """The config `MEASURED_OPS_TOOLS_CONFIG` names, with `MEASURED_OPS_POSTING_CONFIG` as
+    its posting section when set (it wins over the file's; ADR-0025). Either is enough:
+    posting works with no Jira or calendar. None when both are unset (no tools)."""
+    values = os.environ if env is None else env
+    raw = values.get(ENV_CONFIG, "").strip()
+    config = load_tools_config(Path(raw)) if raw else None
+    posting = values.get(ENV_POSTING, "").strip()
+    if not posting:
+        return config
+    return _with_posting(config or ToolsConfig(version=1), posting)

@@ -9,6 +9,7 @@ Three tiers: "auto" runs without asking; "approval" waits in the inbox;
 "never" is blocked and logged, never reaches the inbox, and no approval unblocks it.
 
 Rules no table can override (fail closed):
+- `publish_post` is never "auto": a table that says so doesn't load (ADR-0025);
 - an action type the table doesn't list needs approval;
 - an action an agent marks `risk_level="high"` needs approval, unless its row is
   "never": risk can raise "auto" to "approval" but never lowers "never";
@@ -33,6 +34,7 @@ Decision = Literal["auto", "approval", "never"]
 log = logging.getLogger("measured_ops.policy")
 
 DEMO_POLICY = "approval_policy.demo.toml"
+NEVER_AUTO = frozenset({"publish_post"})  # public under Hassan's name (ADR-0025)
 
 
 class ApprovalPolicy(BaseModel):
@@ -47,6 +49,9 @@ class ApprovalPolicy(BaseModel):
         bad = sorted(t for t in actions if not NAME_RE.match(t))
         if bad:
             raise ValueError(f"action types must be snake_case: {bad}")
+        unasked = sorted(t for t in NEVER_AUTO if actions.get(t) == "auto")
+        if unasked:
+            raise ValueError(f"these action types always need a human, never auto: {unasked}")
         return actions
 
     def decide_type(self, action_type: str) -> Decision:

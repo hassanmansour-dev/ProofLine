@@ -41,6 +41,7 @@ def test_demo_policy_ships_with_the_package() -> None:
 
 def test_demo_tools_config_ships_with_the_package() -> None:
     assert (SRC / "config" / "tools.demo.toml").is_file()
+    assert (SRC / "config" / "posting.demo.toml").is_file()
 
 
 def test_the_base_package_never_imports_mcp() -> None:
@@ -51,7 +52,8 @@ def test_the_base_package_never_imports_mcp() -> None:
 
     code = (
         "import sys; import measured_ops, measured_ops.supervisor, measured_ops.tools, "
-        "measured_ops.tools.config; assert 'mcp' not in sys.modules, 'mcp imported'"
+        "measured_ops.tools.config, measured_ops.posting, measured_ops.checks, "
+        "measured_ops.planning; assert 'mcp' not in sys.modules, 'mcp imported'"
     )
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr
@@ -62,7 +64,12 @@ def test_tests_never_see_the_developers_runtime_config() -> None:
     # run under a real budget or start real MCP servers. The root conftest clears them.
     import os
 
-    for name in ("MEASURED_OPS_LOGS_URL", "MEASURED_OPS_BUDGET_PATH", "MEASURED_OPS_TOOLS_CONFIG"):
+    for name in (
+        "MEASURED_OPS_LOGS_URL",
+        "MEASURED_OPS_BUDGET_PATH",
+        "MEASURED_OPS_TOOLS_CONFIG",
+        "MEASURED_OPS_POSTING_CONFIG",
+    ):
         assert name not in os.environ, name
 
 

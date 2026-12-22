@@ -1,0 +1,53 @@
+# The worker behind /admin
+
+`proofline worker` runs the agents, waits for decisions made in `/admin` and applies them
+(ADR-0024). It keeps nothing on its own disk, so it can run anywhere that stays up.
+
+## Settings
+
+| Variable | Required | What |
+|---|---|---|
+| `MEASURED_OPS_APPROVAL_SURFACE` | yes | `admin`. The local inbox then refuses to start |
+| `MEASURED_OPS_DB_URL` | yes | the `ops_worker` login on the database that has the `ops` schema. Use a direct or **session** connection, never a transaction pooler: the one-worker lock lives on it |
+| `MEASURED_OPS_BUDGET_PATH` | yes | caps per run. Without it the worker doesn't start |
+| `ANTHROPIC_API_KEY`, `TAVILY_API_KEY` | yes | model and search |
+| `MEASURED_OPS_POLICY_PATH` | yes | what needs approval. The demo table isn't used here: it lets some writes run without asking |
+| `MEASURED_OPS_PRICES_PATH` | no | model prices; the demo table when unset |
+| `MEASURED_OPS_TOOLS_CONFIG` | no | ticket moves and calendar blocks |
+| `MEASURED_OPS_POSTING_CONFIG` | no | channels and pre-publish checks (ADR-0025) |
+| `MEASURED_OPS_PLAN_CONFIG` | no | plan blocks for the weekly plan (ADR-0026) |
+
+The judge log and the record of what was posted go to the same database
+(`MEASURED_OPS_LOGS_URL` overrides that).
+
+## Publishing through Buffer
+
+Channels are `manual` until the posting config says otherwise: an approved post then waits
+in `/admin` under "Ready to post", to be copied. To turn Buffer on, set `[buffer] enabled =
+true`, the channel's `connector` and `channel_id_env`, and give the worker `BUFFER_API_KEY`,
+`BUFFER_ORGANIZATION_ID` and the channel ids. The connector was written from Buffer's
+documentation and has never been run against the real service (ADR-0025): make the first
+post on a test channel, and watch it.
+
+If a send may or may not have gone through, the worker stops and never sends it again by
+itself. Look at the channel; if the post isn't there, run `python -m measured_ops.posting
+forget KEY` with the worker's settings and start a new job.
+
+## Stop it
+
+- **Everything, now:** the switch in `/admin`, or `python -m measured_ops.worker kill
+  --reason ...` on the machine. Either one is enough. Nothing new starts. An
+  agent at work is cancelled within about 10 seconds and starts over when both are off. A
+  write that is already going out finishes, because half a write is worse.
+- **The process:** `SIGTERM`. A run in progress continues in the next worker.
+
+## When something looks wrong
+
+| You see | It means |
+|---|---|
+| `/admin` says the worker hasn't been seen | the process is down, or it can't reach the database |
+| `another worker holds the lock; waiting` | an older copy is still running; it goes on by itself |
+| a run "stopped 5 times" | the same write failed five times, over about 20 minutes. The error's name is in the run |
+| a run "stopped 2 times" | the agent failed twice. It isn't tried again, because a pass that stops can have spent up to the run's cap |
+| "it could not be handled" | the run's saved state couldn't be read. Start a new job |
+| `the content changed after it was shown` | the approval didn't match what was waiting; nothing ran. Start a new job |

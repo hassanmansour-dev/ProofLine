@@ -1,0 +1,92 @@
+# Demo posting config (public, ADR-0025). Every value here is made up. The real file is
+# private, named by MEASURED_OPS_POSTING_CONFIG (or [posting] config in the tools config).
+#
+# No secret and no channel id is ever written here: this file names the environment
+# variables that hold them.
+
+version = 1
+
+# A post with one of these words goes only to channels that aren't `personal`.
+business_terms = ["workshop", "workshops", "atelier", "ateliers"]
+
+# alias -> platform (linkedin, tiktok, reels, email) and connector.
+# manual: nothing is sent, you copy the approved text and post it. The default.
+# buffer: published through Buffer right after approval. Needs [buffer] enabled = true and
+#         channel_id_env, the variable holding the channel's id.
+[channels.linkedin_personal]
+platform = "linkedin"
+personal = true
+connector = "manual"
+
+[channels.linkedin_page]
+platform = "linkedin"
+personal = false
+connector = "manual"
+
+[channels.tiktok]
+platform = "tiktok"
+
+[channels.reels]
+platform = "reels"
+
+[channels.newsletter]
+platform = "email"
+
+[buffer]
+enabled = false
+api_key_env = "BUFFER_API_KEY"
+organization_id_env = "BUFFER_ORGANIZATION_ID"
+
+# If a job title for the author appears in a post, it is exactly this one.
+[author]
+name = "Alex Demo"
+title = "Senior Demo Engineer"
+banned_titles = ["Demo Guru", "Chief Demo Officer"]
+
+# The only figures a post may state. `context`: the text must have one of these words.
+[[statistics]]
+figure = "35%"
+source = "Demo survey, page 4 (made up)"
+context = ["pilot", "pilote"]
+
+[[statistics]]
+figure = "3 in 10"
+source = "Demo survey, page 9 (made up)"
+
+# No price of the book in any post until price_approved = true.
+[book]
+title = "The Demo Handbook"
+price = "$20"
+price_approved = false
+
+# Episodes go out strictly in order on each channel, once built and approved.
+[[episodes]]
+number = 1
+built = true
+approved = true
+published_on = ["linkedin_page"]
+
+[[episodes]]
+number = 2
+built = true
+approved = true
+
+[[episodes]]
+number = 3
+built = true
+approved = false
+
+[email]
+mailing_address = "1 Demo Street, Exampleville"
+
+[limits.linkedin]
+characters = 3000
+hashtags = 3
+
+[limits.tiktok]
+characters = 2200
+hashtags = 5
+
+[limits.reels]
+characters = 2200
+hashtags = 10

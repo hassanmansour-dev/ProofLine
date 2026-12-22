@@ -6,11 +6,17 @@ and the preview are rendered here from the params. The supervisor's eval node re
 every executable action with `spec.check(action)`, so an agent can't show the human one
 thing and have the executor run another: what's approved is exactly what runs.
 
-Two types in C5, both from docs/PLAN.md:
+Two types in C5, both from docs/PLAN.md, and one for posting:
 - `triage_ticket` (policy: auto in the demo): move a Jira issue to a status, add or
   remove labels, set its priority. Only issues of the configured projects.
 - `schedule_calendar_block` (policy: approval, per C3): put one block on a configured
   calendar. Personal calendars only: the config holds aliases for them, never work ones.
+- `publish_post` (policy: approval, and no table can say auto; ADR-0025): publish one text on
+  one configured channel. The preview holds every character that would be sent.
+
+From C6 (ADR-0026):
+- `assign_task` (policy: auto): queue one task for one configured agent. Internal work
+  only: whatever that agent proposes still goes through the policy on its own.
 """
 
 from __future__ import annotations
@@ -19,13 +25,14 @@ import builtins
 import hashlib
 import json
 import re
+import unicodedata
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, timedelta
-from typing import Any, Self
+from typing import Any, Literal, Self
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, JsonValue, model_validator
 
 from measured_ops.agent import AgentContractError
 from measured_ops.contracts import NAME_PATTERN, PendingAction, RiskLevel
@@ -37,14 +44,24 @@ ONE_LINE = r"^[^\r\n]+$"
 MAX_BLOCK = timedelta(hours=12)
 
 APPROVE_DRAFT = "approve_draft"  # never executed (ADR-0019): no spec, no executor, ever
+APPROVE_PLAN = "approve_plan"  # the weekly plan draft: a human reads it, nothing runs (ADR-0026)
+
+ORCHESTRATOR = "orchestrator"  # the only agent that may assign tasks, and never to itself
+WEEK_PATTERN = r"^\d{4}-W(0[1-9]|[1-4]\d|5[0-3])$"
+MAX_INPUTS_JSON = 6000
+RESERVED_INPUTS = frozenset({"revision", "previous_preview"})  # the supervisor writes these
 
 
 @dataclass(frozen=True)
 class ToolScope:
-    """What the executors may touch: Jira project keys and calendar aliases (from config)."""
+    """What the executors may touch, from config: Jira projects, calendar aliases, posting
+    channels and assignable agents."""
 
     jira_projects: frozenset[str] = frozenset()
     calendars: frozenset[str] = frozenset()
+    # posting channel alias → its connector (ADR-0025): both are what the human approved
+    posting_channels: Mapping[str, str] = field(default_factory=dict)
+    agents: frozenset[str] = frozenset()  # who `assign_task` may queue work for (ADR-0026)
 
 
 class _Params(BaseModel):
@@ -95,6 +112,24 @@ class BlockParams(_Params):
             raise ValueError("a block ends after it starts")
         if self.end - self.start > MAX_BLOCK:
             raise ValueError(f"a block is at most {MAX_BLOCK.seconds // 3600} hours")
+        return self
+
+
+class AssignParams(_Params):
+    """One task for one agent. `goal` and `inputs` are exactly what its `Task` gets."""
+
+    agent: str = Field(pattern=NAME_PATTERN)
+    goal: str = Field(min_length=1, max_length=500, pattern=ONE_LINE)
+    inputs: dict[str, JsonValue] = Field(default_factory=dict)
+    issue: str | None = Field(default=None, pattern=ISSUE_KEY_RE.pattern)
+    week: str | None = Field(default=None, pattern=WEEK_PATTERN, description="e.g. 2026-W48")
+
+    @model_validator(mode="after")
+    def _plain_inputs(self) -> Self:
+        if len(json.dumps(self.inputs)) > MAX_INPUTS_JSON:
+            raise ValueError(f"inputs are at most {MAX_INPUTS_JSON} characters of JSON")
+        if RESERVED_INPUTS & set(self.inputs):
+            raise ValueError(f"the supervisor sets {sorted(RESERVED_INPUTS)}, not a proposal")
         return self
 
 
@@ -236,10 +271,132 @@ class CalendarBlockSpec(ActionSpec[BlockParams]):
             raise ScopeError(f"calendar {params.calendar!r} is not in the config")
 
 
+POST_TEXT_MAX = 3000
+FIRST_COMMENT_MAX = 1250  # LinkedIn's limit for a first comment, in Buffer's reference
+# Two invisible characters that emoji are made of; the checks read past them.
+_IN_EMOJI = "\u200d\ufe0f"
+
+
+def _unseen(text: str) -> bool:
+    """Control, invisible, line-separator and text-direction characters (but newline and
+    tab): text he can't see, or sees in another order than the reader does."""
+    return any(
+        unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp", "Cn", "Co", "Cs")
+        for c in text
+        if c not in "\n\t" + _IN_EMOJI
+    )
+
+
+class PublishParams(_Params):
+    """One post on one configured channel, exactly as it goes out (ADR-0025)."""
+
+    channel: str = Field(pattern=NAME_PATTERN, description="Channel alias from the config.")
+    connector: Literal["manual", "buffer"]
+    text: str = Field(min_length=1, max_length=POST_TEXT_MAX)
+    first_comment: str | None = Field(default=None, min_length=1, max_length=FIRST_COMMENT_MAX)
+    language: Literal["en", "fr"] = "en"
+    kind: Literal["post", "episode", "book"] = "post"
+    episode: int | None = Field(default=None, ge=1, le=10_000)
+
+    @model_validator(mode="after")
+    def _publishable(self) -> Self:
+        if (self.kind == "episode") != (self.episode is not None):
+            raise ValueError("an episode post has an episode number, and no other post does")
+        if _unseen(self.text) or _unseen(self.first_comment or ""):
+            raise ValueError("control, zero-width or text-direction characters can't be reviewed")
+        return self
+
+
+class PublishPostSpec(ActionSpec[PublishParams]):
+    type = "publish_post"
+    params_model = PublishParams
+
+    def target(self, params: PublishParams) -> str:
+        return f"post:{params.channel}"
+
+    def preview(self, params: PublishParams) -> str:
+        kind = f"episode {params.episode}" if params.kind == "episode" else params.kind
+        how = {
+            "manual": "manual (nothing is sent, you copy and post it)",
+            "buffer": "buffer (published right after approval)",
+        }[params.connector]
+        lines = [
+            f"Post to {params.channel}",
+            f"- Connector: {how}",
+            f"- Language: {'French' if params.language == 'fr' else 'English'}",
+            f"- Kind: {kind}",
+            f"- Length: {len(params.text)} characters",
+            f"- First comment: {'yes, below' if params.first_comment else 'none'}",
+            "",
+            "## Text",
+            "",
+            params.text,
+        ]
+        if params.first_comment:
+            lines += ["", "## First comment", "", params.first_comment]
+        return "\n".join(lines)
+
+    def identity(self, params: PublishParams) -> dict[str, Any]:
+        # The same text on the same channel is the same post: a new first comment or a new
+        # connector must not publish it a second time.
+        return {"channel": params.channel, "text": params.text}
+
+    def check_scope(self, params: PublishParams, scope: ToolScope) -> None:
+        connector = scope.posting_channels.get(params.channel)
+        if connector is None:
+            raise ScopeError(f"channel {params.channel!r} is not in the posting config")
+        if connector != params.connector:
+            raise ScopeError(
+                f"channel {params.channel!r} uses connector {connector}, not {params.connector}"
+            )
+
+
+class AssignTaskSpec(ActionSpec[AssignParams]):
+    type = "assign_task"
+    params_model = AssignParams
+
+    def target(self, params: AssignParams) -> str:
+        return f"agent:{params.agent}"
+
+    def preview(self, params: AssignParams) -> str:
+        lines = [f"Assign a task: {params.agent}"]
+        if params.issue:
+            lines.append(f"- Ticket: {params.issue}")
+        if params.week:
+            lines.append(f"- Week: {params.week}")
+        # Ticket text is untrusted. As JSON in a code block it can't add lines or Markdown,
+        # and it stays as written, so the eval node's injection check still sees it.
+        gets = {"goal": params.goal, "inputs": params.inputs}
+        body = json.dumps(gets, indent=2, ensure_ascii=False)
+        return "\n".join([*lines, "", "What the agent gets:", "```json", body, "```"])
+
+    def identity(self, params: AssignParams) -> dict[str, Any]:
+        # A ticket goes to an agent once a week, even if its title changed since.
+        if params.issue and params.week:
+            return {"agent": params.agent, "issue": params.issue, "week": params.week}
+        return params.model_dump(mode="json")
+
+    def check_scope(self, params: AssignParams, scope: ToolScope) -> None:
+        if params.agent == ORCHESTRATOR:
+            raise ScopeError("the orchestrator can't be assigned tasks")
+        if params.agent not in scope.agents:
+            raise ScopeError(f"agent {params.agent!r} is not assignable in the config")
+        if params.issue and params.issue.split("-", 1)[0] not in scope.jira_projects:
+            raise ScopeError(f"{params.issue} is not in a configured Jira project")
+
+
 TRIAGE = TriageSpec()
 CALENDAR_BLOCK = CalendarBlockSpec()
+PUBLISH_POST = PublishPostSpec()
+ASSIGN_TASK = AssignTaskSpec()
 
 # Every executable type. A type here never runs without a configured executor (the
 # supervisor fails loudly); a type not here is never executed ("manual" outcome).
-SPECS: dict[str, ActionSpec[Any]] = {TRIAGE.type: TRIAGE, CALENDAR_BLOCK.type: CALENDAR_BLOCK}
+SPECS: dict[str, ActionSpec[Any]] = {
+    TRIAGE.type: TRIAGE,
+    CALENDAR_BLOCK.type: CALENDAR_BLOCK,
+    PUBLISH_POST.type: PUBLISH_POST,
+    ASSIGN_TASK.type: ASSIGN_TASK,
+}
 assert APPROVE_DRAFT not in SPECS  # ADR-0019
+assert APPROVE_PLAN not in SPECS  # ADR-0026

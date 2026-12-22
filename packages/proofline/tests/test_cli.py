@@ -347,3 +347,56 @@ def test_golden_help_says_the_budget_is_per_item() -> None:
     result = CliRunner().invoke(cli.app, ["golden", "--help"])
     assert result.exit_code == 0
     assert "caps each item, not the whole run" in " ".join((cli.golden.__doc__ or "").split())
+
+
+def test_propose_with_a_channel_waits_with_a_post(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    from measured_ops import load_policy
+    from measured_ops.checkpoint import open_checkpointer
+    from measured_ops.supervisor import build_supervisor
+    from proofline.agent import ContentAgent
+
+    config = tmp_path / "posting.toml"
+    config.write_text(
+        'version = 1\n[channels.demo]\nplatform = "linkedin"\npersonal = false\n[author]\ntitle = "Engineer"\n',
+        encoding="utf-8",
+    )
+    url = f"sqlite:///{tmp_path / 'ops.db'}"
+    monkeypatch.setenv("MEASURED_OPS_INBOX_CHECKPOINTER_URL", url)
+    monkeypatch.setenv("MEASURED_OPS_POSTING_CONFIG", str(config))
+    llm = FakeLLM().queue(make_outline(), make_draft(), make_critique(9))
+    deps = make_deps(tmp_path, llm)
+    monkeypatch.setattr(cli, "build_deps", lambda settings: deps)
+
+    result = CliRunner().invoke(cli.app, ["propose", "--topic", "Loops", "--channel", "demo"])
+
+    assert result.exit_code == 0, result.output
+    thread_id = result.output.strip().split()[-1]
+
+    async def state() -> object:
+        async with open_checkpointer(url) as saver:
+            graph = build_supervisor([ContentAgent(deps)], load_policy()).compile(
+                checkpointer=saver
+            )
+            return await graph.aget_state({"configurable": {"thread_id": thread_id}})
+
+    [action] = asyncio.run(state()).values["pending_actions"]  # type: ignore[attr-defined]
+    assert (action.type, action.target) == ("publish_post", "post:demo")
+
+
+def test_propose_says_when_the_channel_or_the_config_is_wrong(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MEASURED_OPS_INBOX_CHECKPOINTER_URL", f"sqlite:///{tmp_path / 'o.db'}")
+    monkeypatch.setattr(cli, "build_deps", lambda settings: make_deps(tmp_path))
+    args = ["propose", "--topic", "Loops", "--channel", "demo"]
+    result = CliRunner().invoke(cli.app, args)
+    assert result.exit_code == 1
+    assert "not a configured channel" in result.output
+    monkeypatch.setenv("MEASURED_OPS_POSTING_CONFIG", str(tmp_path / "none.toml"))
+    result = CliRunner().invoke(cli.app, args)
+    assert result.exit_code == 1
+    assert "error:" in result.output

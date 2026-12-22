@@ -17,6 +17,10 @@ same file wherever it was started. While it exists:
 Engage it from anywhere that can touch the file (`python -m measured_ops.worker kill
 --reason ...`, or by hand), with no process to reach. Every supervisor gets it by default
 (`KillSwitch.from_env()`), so a runner can't forget to wire it.
+
+With `MEASURED_OPS_DB_URL` set (ADR-0024) there are two switches, the file and the one in
+/admin, and either one stops everything. If the database can't be read, the switch counts
+as on: not knowing is not permission.
 """
 
 from __future__ import annotations
@@ -45,6 +49,12 @@ class KillSwitch:
 
     @classmethod
     def from_env(cls) -> KillSwitch:
+        switch = cls._file_from_env()
+        url = os.environ.get("MEASURED_OPS_DB_URL", "").strip()
+        return AdminKillSwitch(switch.path, url) if url else switch
+
+    @classmethod
+    def _file_from_env(cls) -> KillSwitch:
         raw = os.environ.get(ENV, "").strip()
         if not raw:
             switch = cls(Path.home() / DEFAULT_DIR / DEFAULT_NAME)
@@ -90,3 +100,27 @@ class KillSwitch:
         reason = self.reason()
         if reason is not None:
             raise KillSwitchEngaged(f"kill switch is on ({self.path}): {reason}")
+
+
+class AdminKillSwitch(KillSwitch):
+    """The file, plus the switch in /admin (`ops.controls`). `engage` and `release` here
+    only touch the file: the row belongs to the person signed in to /admin."""
+
+    def __init__(self, path: Path, url: str) -> None:
+        super().__init__(path)
+        self.url = url
+
+    def engaged(self) -> bool:
+        return self.reason() is not None
+
+    def reason(self) -> str | None:
+        here = super().reason()
+        if here is not None:
+            return here
+        from measured_ops.ops_store import kill_reason_now  # needs the `postgres` extra
+
+        try:
+            return kill_reason_now(self.url)
+        except Exception as exc:
+            log.error("kill switch: can't read it from the database (%s)", type(exc).__name__)
+            return "the database can't be read, so nothing runs"

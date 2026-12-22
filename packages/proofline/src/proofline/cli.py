@@ -14,8 +14,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 import typer
 from dotenv import find_dotenv, load_dotenv
@@ -94,8 +95,19 @@ def _deps_or_exit() -> Deps:
         raise typer.Exit(code=1) from exc
 
 
-async def propose_topic(topic: str, audience: str, deps: Deps) -> tuple[str, bool, str]:
-    """Start one content-agent run in the inbox's database (ADR-0019).
+def _posting_channels() -> dict[str, str]:
+    """Channel alias → connector from the posting config; empty without one (ADR-0025)."""
+    from measured_ops.posting import posting_facts_from_env
+
+    facts = posting_facts_from_env()
+    return facts.connectors() if facts else {}
+
+
+async def propose_topic(
+    topic: str, audience: str, deps: Deps, post: Mapping[str, Any] | None = None
+) -> tuple[str, bool, str]:
+    """Start one content-agent run in the inbox's database (ADR-0019). `post` holds the
+    `publish_post` inputs (`channel`, `language`, ...; ADR-0025), if it is one.
 
     Returns (thread id, paused at the gate, the agent's summary or error)."""
     from measured_ops import Task, initial_ops_state
@@ -110,16 +122,23 @@ async def propose_topic(topic: str, audience: str, deps: Deps) -> tuple[str, boo
     from measured_ops.supervisor import build_supervisor
     from proofline.agent import ContentAgent
 
-    agent = ContentAgent(deps, judge_log=judge_log_from_env())
+    executors = None
+    if post:  # the supervisor checks the channel against the config before the pause
+        from measured_ops.tools.mcp import executors_from_env
+
+        executors = executors_from_env()
+    agent = ContentAgent(deps, judge_log=judge_log_from_env(), channels=_posting_channels())
     task = Task(
         agent=agent.name,
-        goal="Draft a LinkedIn post, a 1-minute clip script and a lesson outline.",
-        inputs={"topic": topic, "audience": audience},
+        goal=f"Write a post for {post['channel']}."
+        if post
+        else "Draft a LinkedIn post, a 1-minute clip script and a lesson outline.",
+        inputs={"topic": topic, "audience": audience, **(post or {})},
     )
     thread_id = new_thread_id()
     policy = load_policy(env_path("MEASURED_OPS_POLICY_PATH"))
     async with open_checkpointer(checkpointer_url()) as saver:
-        graph = build_supervisor([agent], policy).compile(checkpointer=saver)
+        graph = build_supervisor([agent], policy, executors=executors).compile(checkpointer=saver)
         timeout = revision_timeout_from_env()
         try:
             # The inbox's revision timeout: a run still going here is cut off before the
@@ -145,12 +164,18 @@ async def propose_topic(topic: str, audience: str, deps: Deps) -> tuple[str, boo
 def propose(
     topic: Annotated[str, typer.Option(help="What the post is about")],
     audience: Annotated[str, typer.Option(help="Who it's for")] = "developers new to AI",
+    channel: Annotated[
+        str | None,
+        typer.Option(help="Propose a post for this channel of MEASURED_OPS_POSTING_CONFIG"),
+    ] = None,
+    language: Annotated[str, typer.Option(help="en or fr, with --channel")] = "en",
     verbose: Annotated[bool, typer.Option("--verbose", "-v", help="log each node")] = False,
 ) -> None:
     """Draft one topic with the content agent; the draft waits in the inbox for approval.
 
     Until C6 creates tasks, this is how a topic gets in. Uses the inbox's database
-    (MEASURED_OPS_INBOX_CHECKPOINTER_URL, docs/INBOX.md). Never publishes (ADR-0019).
+    (MEASURED_OPS_INBOX_CHECKPOINTER_URL, docs/INBOX.md). Publishes nothing: a draft is
+    pasted by hand (ADR-0019), and a post for a --channel waits for approval (ADR-0025).
     """
     logging.basicConfig(
         level=logging.INFO if verbose else logging.WARNING,
@@ -158,9 +183,14 @@ def propose(
     )
     deps = _deps_or_exit()
     from measured_ops.killswitch import KillSwitchEngaged
+    from measured_ops.tools.errors import ToolConfigError
 
+    post = {"channel": channel, "language": language} if channel else None
     try:
-        thread_id, paused, summary = asyncio.run(propose_topic(topic, audience, deps))
+        thread_id, paused, summary = asyncio.run(propose_topic(topic, audience, deps, post))
+    except ToolConfigError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
     except KillSwitchEngaged as exc:
         typer.echo(f"error: {exc}; nothing ran", err=True)
         raise typer.Exit(code=1) from exc
@@ -308,13 +338,51 @@ def inbox() -> None:
     from measured_ops.echo import EchoAgent
     from measured_ops.inbox import server  # needs measured-ops[inbox]
     from measured_ops.judge_log import judge_log_from_env
+    from measured_ops.tools.errors import ToolConfigError
     from proofline.agent import ContentAgent
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     deps = _deps_or_exit()
     judge_log = judge_log_from_env()  # one log: critic lines and decisions (ADR-0019)
-    agents: list[Agent] = [ContentAgent(deps, judge_log=judge_log), EchoAgent()]
+    try:
+        channels = _posting_channels()
+    except ToolConfigError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    content = ContentAgent(deps, judge_log=judge_log, channels=channels)
+    agents: list[Agent] = [content, EchoAgent()]
     raise typer.Exit(code=server.serve(agents, judge_log=judge_log))
+
+
+@app.command()
+def worker() -> None:
+    """Run the agents behind /admin: queued jobs, his decisions, digests (ADR-0024).
+
+    Settings: docs/ADMIN_WORKER.md. It exits with 2 when they are unusable. The judge log
+    and the record of what was posted go to the same database, so nothing is lost when the
+    machine is replaced.
+    """
+    from measured_ops import admin_worker  # needs measured-ops[postgres]
+    from measured_ops.pg_logs import ENV as LOGS_ENV
+    from measured_ops.tools.errors import ToolError
+    from proofline.worker import build_wiring
+
+    # force: the format is part of what a hosted log shows, and libraries may set one first
+    logging.basicConfig(
+        level=logging.INFO, format="%(levelname)s %(name)s: %(message)s", force=True
+    )
+    deps = _deps_or_exit()
+    try:
+        settings = admin_worker.WorkerSettings.from_env()
+        if not os.environ.get(LOGS_ENV, "").strip():
+            os.environ[LOGS_ENV] = settings.db_url
+        wire, rows, judge_log = build_wiring(deps)
+    except (admin_worker.WorkerConfigError, ToolError, ValueError, OSError) as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+    raise typer.Exit(
+        code=asyncio.run(admin_worker.serve(settings, wire, rows=rows, judge_log=judge_log))
+    )
 
 
 @app.command()

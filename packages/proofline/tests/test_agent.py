@@ -17,7 +17,10 @@ from langgraph.types import Command
 from measured_ops import ApprovalDecision, Task, initial_ops_state, load_policy
 from measured_ops.agent import check_agent_graph
 from measured_ops.contracts import SERDE_ALLOWLIST
+from measured_ops.posting import build_publish_executor, load_posting_facts
 from measured_ops.supervisor import build_supervisor
+from measured_ops.tools.executors import Executors
+from measured_ops.tools.specs import PUBLISH_POST, ToolScope
 from proofline.agent import APPROVE_DRAFT, ContentAgent
 from tests.fakes import FakeLLM, make_critique, make_deps, make_draft, make_outline
 
@@ -40,7 +43,12 @@ def _agent(tmp_path: Path, *critic_scores: int) -> ContentAgent:
 
 def _app(agent: ContentAgent) -> Any:
     saver = InMemorySaver(serde=JsonPlusSerializer(allowed_msgpack_modules=SERDE_ALLOWLIST))
-    return build_supervisor([agent], load_policy()).compile(checkpointer=saver)
+    executors = None
+    if agent.channels:  # the demo posting config: every channel is manual
+        facts = load_posting_facts()
+        scope = ToolScope(posting_channels=facts.connectors())
+        executors = Executors([build_publish_executor(facts)], scope)
+    return build_supervisor([agent], load_policy(), executors=executors).compile(checkpointer=saver)
 
 
 def _task(**inputs: Any) -> Task:
@@ -242,3 +250,68 @@ async def test_a_judge_log_that_cannot_be_set_up_fails_before_any_model_call(
     with pytest.raises(ConnectionError, match="not there"):
         await run_agent(agent, agent.build(), task)
     assert llm.calls == []
+
+
+# ── publish_post (ADR-0025) ───────────────────────────────────────────────────
+
+
+def _posting_agent(tmp_path: Path, **draft: Any) -> ContentAgent:
+    llm = FakeLLM().queue(make_outline(), make_draft(**draft), make_critique(9))
+    return ContentAgent(make_deps(tmp_path, llm), channels={"linkedin_page": "manual"})
+
+
+async def test_with_a_channel_it_proposes_one_plain_text_post(tmp_path: Path) -> None:
+    out = await _app(_posting_agent(tmp_path)).ainvoke(
+        initial_ops_state(_task(channel="linkedin_page")), CFG
+    )
+
+    [result] = out["results"]
+    [action] = result.actions
+    assert (action.type, action.target) == ("publish_post", "post:linkedin_page")
+    params = PUBLISH_POST.check(action)
+    assert (params.connector, params.language, params.kind) == ("manual", "en", "post")
+    assert params.text == (
+        "Your agent crashed at step nine. With a checkpointer, you lose one step.\n\n"
+        "Long runs fail midway.\n\n"
+        "State is saved after each step.\n\n"
+        "Call it again with the same thread id.\n\n"
+        "Add a SQLite checkpointer to one graph today."
+    )
+    assert params.first_comment is not None
+    assert params.first_comment.startswith("Sources:\nhttps://")
+    assert out["__interrupt__"][0].value["preview"] == action.preview  # it waits for approval
+
+
+async def test_without_a_channel_nothing_changes(tmp_path: Path) -> None:
+    out = await _app(_posting_agent(tmp_path)).ainvoke(initial_ops_state(_task()), CFG)
+    assert out["__interrupt__"][0].value["type"] == APPROVE_DRAFT
+
+
+@pytest.mark.parametrize(
+    ("inputs", "reason"),
+    [
+        ({"channel": "elsewhere"}, "not a configured channel"),
+        ({"channel": 3}, "must be a string"),
+        ({"channel": "linkedin_page", "language": "de"}, "not valid"),
+        ({"channel": "linkedin_page", "kind": "episode"}, "episode number"),
+    ],
+)
+async def test_bad_post_inputs_fail_before_any_model_call(
+    tmp_path: Path, inputs: dict[str, Any], reason: str
+) -> None:
+    agent = _posting_agent(tmp_path)
+    out = await _app(agent).ainvoke(initial_ops_state(_task(**inputs)), CFG)
+    [result] = out["results"]
+    assert result.status == "failed"
+    assert reason in (result.error or "")
+    assert agent.deps.llm.calls == []  # type: ignore[attr-defined]
+
+
+async def test_a_french_post_is_asked_for_in_french(tmp_path: Path) -> None:
+    agent = _posting_agent(tmp_path)
+    task = _task(channel="linkedin_page", language="fr", kind="episode", episode=2)
+    out = await _app(agent).ainvoke(initial_ops_state(task), CFG)
+    params = PUBLISH_POST.check(out["results"][0].actions[0])
+    assert (params.language, params.episode) == ("fr", 2)
+    writer = next(c for c in agent.deps.llm.calls if c.role == "writer")  # type: ignore[attr-defined]
+    assert "write every part in French" in writer.prompt.user

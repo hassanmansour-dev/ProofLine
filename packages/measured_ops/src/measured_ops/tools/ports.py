@@ -11,10 +11,11 @@ aren't in the config are never returned. Everything a tool returns is untrusted 
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import datetime
 from typing import Protocol
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, JsonValue
 
 
 class _Model(BaseModel):
@@ -74,4 +75,28 @@ class CalendarWrites(Protocol):
         description: str | None = None,
     ) -> str:
         """Create the event; return its id."""
+        ...
+
+
+class JobReads(Protocol):
+    """What the orchestrator may see of the job queue (C6, ADR-0026)."""
+
+    async def find(self, key: str) -> str | None:
+        """The id of the job queued under `key`, whatever its state, or None."""
+        ...
+
+
+class JobQueue(JobReads, Protocol):
+    """Work waiting for an agent. Only the `assign_task` executor holds one."""
+
+    async def enqueue(
+        self,
+        key: str,
+        agent: str,
+        goal: str,
+        inputs: Mapping[str, JsonValue],
+        jira_key: str | None,
+    ) -> str:
+        """Queue one task under `key` and return its id. `key` is unique: if two callers
+        race, the second gets the first one's id and no second job."""
         ...

@@ -49,6 +49,7 @@ A rejection without feedback, or past the cap, ends the run with the decision re
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 from collections.abc import Awaitable, Callable, Hashable, Mapping, Sequence
@@ -79,7 +80,7 @@ from measured_ops.policy import ApprovalPolicy
 from measured_ops.prices import load_model_prices
 from measured_ops.tools.errors import ScopeError, ToolConfigError, ToolUnavailableError
 from measured_ops.tools.executors import Executors, execute_action
-from measured_ops.tools.specs import SPECS
+from measured_ops.tools.specs import ASSIGN_TASK, ORCHESTRATOR, SPECS
 from measured_ops.usage import collect_usage
 
 log = logging.getLogger("measured_ops.supervisor")
@@ -309,7 +310,9 @@ def build_supervisor(
                 f"no agent named {task.agent!r} for task {task.id}; known agents: {sorted(graphs)}"
             )
         agent, graph = graphs[task.agent]
-        switch.check()  # KillSwitchEngaged: nothing runs, the run stays resumable
+        # KillSwitchEngaged: nothing runs, the run stays resumable. In a thread: the switch
+        # may be a row in the database (ADR-0024).
+        await asyncio.to_thread(switch.check)
         prior = state.get("usage") or []
         if run_budget is not None:
             try:
@@ -370,6 +373,12 @@ def build_supervisor(
                 f"agent {state['task'].agent!r} reused action ids {reused} from an earlier round"
             )
         for action in state["results"][-1].actions:
+            if action.type == ASSIGN_TASK.type and state["task"].agent != ORCHESTRATOR:
+                # agents that queue work for each other would loop without a human (ADR-0026)
+                raise AgentContractError(
+                    f"agent {state['task'].agent!r} proposed {ASSIGN_TASK.type}: only the "
+                    "orchestrator may assign tasks"
+                )
             check_executable(action)
         scored: list[PendingAction] = []
         for action in state["results"][-1].actions:
@@ -436,7 +445,7 @@ def build_supervisor(
             # The kill switch stops writes too, not only agent runs (ADR-0023). Not
             # retried: the run stops here with the decision saved, and the action runs
             # once after release. A "manual" outcome runs nothing, so it isn't stopped.
-            switch.check()
+            await asyncio.to_thread(switch.check)
         outcome = await execute_action(action, executors)
         return {"executed": [outcome]}
 
