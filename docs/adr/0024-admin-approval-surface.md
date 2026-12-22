@@ -41,8 +41,9 @@ nothing runs, the approval is withdrawn and the run fails, visibly.
 unreachable the worker does nothing and logs it. A switch that is on cancels an
 agent at work; a write already going out finishes. A run that stops is continued with a
 growing wait. After five starts without progress it fails, or after two when the next step
-is an agent's pass: what a stopped pass spent isn't in the budget, so each new try can cost
-up to the cap again. Starts are counted in the database and survive a restart.
+is an agent's pass, because every try pays for its calls again. Each finished call is written
+to `measured_ops_spend` at once, so a stopped pass counts against the run's cap; only the
+call under way when it was stopped does not. Starts are counted in the database and survive a restart.
 
 **6. One worker.** A Postgres advisory lock on its own connection. A new deploy waits for
 the old one to go; a worker that loses the lock exits.

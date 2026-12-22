@@ -18,12 +18,16 @@ from zoneinfo import ZoneInfo
 
 import psycopg
 import pytest
+from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+from langchain_core.messages import AIMessage
 from langgraph.graph import END, START, StateGraph
 from ops_db import OpsDb, ops_database
 from tool_fakes import FakeJira, TriageStubAgent
 from worker_fakes import FileJira, approval_policy, triage_executors, worker_settings
 
 from conftest import PG_ENV
+from measured_evals import Usage
+from measured_evals.budget import Budget
 from measured_ops import PendingAction
 from measured_ops.admin_worker import (
     Wiring,
@@ -52,6 +56,7 @@ from measured_ops.ops_store import (
 )
 from measured_ops.posting.errors import PublishUncertainError
 from measured_ops.prices import load_model_prices
+from measured_ops.spend import PostgresSpendLog
 from measured_ops.supervisor import build_supervisor
 from measured_ops.tools.errors import ToolError
 
@@ -87,11 +92,15 @@ async def bridge_on(
     switch = AdminKillSwitch(KillSwitch.from_env().path, url)
     async with open_store(url) as store, open_checkpointer(url) as saver:
         await store.register(ROWS)
+        spend = PostgresSpendLog(url)
         graph = build_supervisor(
             kwargs.pop("agents", None) or [TriageStubAgent(jira), EchoAgent("approve_draft")],
             policy,
             executors=triage_executors(jira),
             kill_switch=switch,
+            budget=kwargs.pop("budget", None),
+            prices=load_model_prices(),
+            spend=spend,
         ).compile(checkpointer=saver)
         inbox = Inbox(
             graph,
@@ -102,7 +111,9 @@ async def bridge_on(
             kill_switch=switch,
         )
         kwargs.setdefault("backoff_s", 0.0)
-        bridge = Bridge(inbox, store, kill_switch=switch, prices=load_model_prices(), **kwargs)
+        bridge = Bridge(
+            inbox, store, kill_switch=switch, prices=load_model_prices(), spend=spend, **kwargs
+        )
         try:
             yield bridge, store, jira
         finally:
@@ -309,6 +320,80 @@ async def test_an_agent_that_keeps_failing_spends_two_passes_at_most(
         ("failed", f"stopped {MAX_AGENT_TRIES} times: ValueError")
     ]
     assert "text of the draft" not in caplog.text
+
+
+class PayingAgent:
+    """Makes `calls` model calls of 100 tokens per start, then fails `failures` times."""
+
+    name = "ops"
+
+    def __init__(self, *, calls: int = 1, failures: int = 0) -> None:
+        self.calls, self.failures = calls, failures
+        self.made = 0
+
+    def build(self) -> Any:
+        async def work(state: _SlowState) -> dict[str, Any]:
+            usage = {"input_tokens": 90, "output_tokens": 10, "total_tokens": 100}
+            for _ in range(self.calls):
+                message = AIMessage("ok", usage_metadata=usage)
+                await GenericFakeChatModel(messages=iter([message])).ainvoke("hi")
+                self.made += 1
+            if self.failures:
+                self.failures -= 1
+                raise ValueError("cut off")
+            task = state["task"]
+            return {
+                "result": AgentResult(
+                    task_id=task.id, agent=self.name, status="succeeded", summary="ok"
+                )
+            }
+
+        graph = StateGraph(_SlowState, input_schema=AgentInput, output_schema=AgentOutput)
+        graph.add_node("work", work)
+        graph.add_edge(START, "work")
+        graph.add_edge("work", END)
+        return graph.compile()
+
+
+async def test_what_a_cut_off_pass_spent_is_counted_once(db: OpsDb) -> None:
+    agent = PayingAgent(calls=2, failures=1)
+    async with bridge_on(db, agents=[agent]) as (bridge, _, _):
+        db.enqueue("ops", "Work.")
+        await settle(bridge, 1)
+        await settle(bridge, 3)
+    assert db.sql("select status, calls, tokens from ops.runs") == [("succeeded", 4, 400)]
+
+
+async def test_a_new_try_does_not_get_a_fresh_allowance(db: OpsDb) -> None:
+    agent = PayingAgent(calls=2, failures=1)
+    async with bridge_on(db, agents=[agent], budget=Budget(max_calls=3)) as (bridge, _, _):
+        db.enqueue("ops", "Work.")
+        await settle(bridge, 4)
+    assert agent.made == 3
+    [(status, calls, error)] = db.sql("select status, calls, error from ops.runs")
+    assert (status, calls) == ("failed", 3)
+    assert error.startswith("budget:")
+
+
+async def test_a_run_given_up_shows_what_it_spent(db: OpsDb) -> None:
+    agent = PayingAgent(calls=1, failures=9)
+    async with bridge_on(db, agents=[agent]) as (bridge, _, _):
+        db.enqueue("ops", "Work.")
+        await settle(bridge, 5)
+    assert db.sql("select status, calls, tokens from ops.runs") == [
+        ("failed", MAX_AGENT_TRIES, 100 * MAX_AGENT_TRIES)
+    ]
+
+
+def test_spend_of_earlier_passes_is_forgotten(db: OpsDb) -> None:
+    spend = PostgresSpendLog(db.worker_url)
+    usage = Usage(agent="ops", model="m", input_tokens=5)
+    for pass_ in (0, 1):
+        spend.add("t", pass_, usage)
+    spend.add("other", 0, usage)
+    spend.forget_before("t", 1)
+    assert (spend.lost("t", 0), spend.lost("t", 1)) == ([], [usage])
+    assert spend.lost("other", 0) == [usage]
 
 
 async def test_an_error_that_says_what_to_do_is_shown(db: OpsDb) -> None:
