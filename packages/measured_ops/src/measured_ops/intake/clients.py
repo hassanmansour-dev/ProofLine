@@ -1,0 +1,247 @@
+"""The three services the intake talks to (ADR-0029), each with the least it needs: a Jira
+account's token, a Google service account that sees one shared folder, and a storage account
+that can only touch one bucket. Errors name the service and the status, never an answer."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import time
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any
+from urllib.parse import quote
+
+import httpx
+
+from measured_ops.tools.errors import ToolConfigError, ToolError, ToolUnavailableError
+
+TOKEN_URL = "https://oauth2.googleapis.com/token"
+DRIVE_URL = "https://www.googleapis.com/drive/v3/files"
+DRIVE_SCOPE = "https://www.googleapis.com/auth/drive.readonly"
+FILE_FIELDS = "id,name,size,mimeType,md5Checksum"
+
+
+class _Http:
+    name = "service"
+
+    def __init__(self, transport: httpx.AsyncBaseTransport | None = None) -> None:
+        self._transport = transport
+
+    async def _send(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
+        try:
+            async with httpx.AsyncClient(transport=self._transport, timeout=120.0) as client:
+                answer = await client.request(method, url, **kwargs)
+        except httpx.HTTPError as exc:
+            raise ToolUnavailableError(
+                f"{self.name} can't be reached ({type(exc).__name__})"
+            ) from None
+        if answer.status_code == 429 or answer.status_code >= 500:
+            raise ToolUnavailableError(f"{self.name} answered HTTP {answer.status_code}")
+        return answer
+
+    async def _json(self, method: str, url: str, **kwargs: Any) -> Any:
+        answer = await self._send(method, url, **kwargs)
+        if answer.status_code >= 400:
+            raise ToolError(f"{self.name} refused (HTTP {answer.status_code})")
+        try:
+            return answer.json()
+        except ValueError:
+            raise ToolError(f"{self.name} gave an unexpected answer") from None
+
+
+@dataclass(frozen=True)
+class RawTicket:
+    key: str
+    summary: str
+    description: Mapping[str, Any] | None
+
+
+class Jira(_Http):
+    name = "Jira"
+
+    def __init__(
+        self,
+        site: str,
+        project: str,
+        label: str,
+        email: str,
+        token: str,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        super().__init__(transport)
+        self._site, self._project, self._label = site, project, label
+        self._auth = httpx.BasicAuth(email, token)
+
+    async def tickets(self) -> list[RawTicket]:
+        jql = (
+            f'project = "{self._project}" AND labels = "{self._label}"'
+            " AND statusCategory != Done ORDER BY created ASC"
+        )
+        params = {"jql": jql, "fields": "summary,description", "maxResults": "50"}
+        url = f"{self._site}/rest/api/3/search/jql"
+        body = await self._json("GET", url, params=params, auth=self._auth)
+        try:
+            found = [
+                RawTicket(i["key"], i["fields"]["summary"], i["fields"].get("description"))
+                for i in body["issues"]
+            ]
+        except (KeyError, TypeError, AttributeError):
+            raise ToolError("Jira gave an unexpected answer") from None
+        return [t for t in found if t.key.startswith(f"{self._project}-")]
+
+    async def comment(self, key: str, text: str, link: str | None) -> None:
+        words: list[dict[str, Any]] = [{"type": "text", "text": text}]
+        if link:
+            mark = {"type": "link", "attrs": {"href": link}}
+            words += [
+                {"type": "text", "text": " "},
+                {"type": "text", "text": link, "marks": [mark]},
+            ]
+        doc = {"type": "doc", "version": 1, "content": [{"type": "paragraph", "content": words}]}
+        url = f"{self._site}/rest/api/3/issue/{quote(key)}/comment"
+        await self._json("POST", url, json={"body": doc}, auth=self._auth)
+
+
+@dataclass(frozen=True)
+class DriveFile:
+    id: str
+    name: str
+    size: int
+    mime: str
+    md5: str
+
+
+class Drive(_Http):
+    name = "Google Drive"
+
+    def __init__(
+        self, folder: str, key: str, transport: httpx.AsyncBaseTransport | None = None
+    ) -> None:
+        super().__init__(transport)
+        self._folder = folder
+        try:
+            account = json.loads(key)
+            self._email, self._pem = str(account["client_email"]), str(account["private_key"])
+        except (ValueError, KeyError, TypeError):
+            raise ToolConfigError("the Google Drive key isn't a service account's JSON") from None
+        self._token, self._until = "", 0.0
+
+    async def _headers(self) -> dict[str, str]:
+        if time.time() > self._until:
+            import jwt  # with cryptography, from the `tools` extra
+
+            now = int(time.time())
+            claims = {
+                "iss": self._email,
+                "scope": DRIVE_SCOPE,
+                "aud": TOKEN_URL,
+                "iat": now,
+                "exp": now + 3600,
+            }
+            try:
+                signed = jwt.encode(claims, self._pem, algorithm="RS256")
+            except Exception:  # the library's message can quote the key
+                raise ToolConfigError("the Google Drive key can't sign") from None
+            grant = "urn:ietf:params:oauth:grant-type:jwt-bearer"
+            body = await self._json(
+                "POST", TOKEN_URL, data={"grant_type": grant, "assertion": signed}
+            )
+            self._token, self._until = str(body["access_token"]), now + 3000
+        return {"Authorization": f"Bearer {self._token}"}
+
+    async def files(self) -> list[DriveFile]:
+        """The folder's files, newest first."""
+        params = {
+            "q": f"'{self._folder}' in parents and trashed = false",
+            "fields": f"files({FILE_FIELDS})",
+            "orderBy": "modifiedTime desc",
+            "pageSize": "1000",
+            "supportsAllDrives": "true",
+            "includeItemsFromAllDrives": "true",
+        }
+        body = await self._json("GET", DRIVE_URL, params=params, headers=await self._headers())
+        return [
+            DriveFile(f["id"], f["name"], int(f["size"]), f["mimeType"], f["md5Checksum"])
+            for f in body.get("files", [])
+            if "size" in f and "md5Checksum" in f  # a folder or a Google document has none
+        ]
+
+    async def download(self, file: DriveFile) -> bytes:
+        params = {"alt": "media", "supportsAllDrives": "true"}
+        answer = await self._send(
+            "GET", f"{DRIVE_URL}/{file.id}", params=params, headers=await self._headers()
+        )
+        if answer.status_code >= 400:
+            raise ToolError(f"Google Drive refused the file (HTTP {answer.status_code})")
+        data = answer.content
+        if hashlib.md5(data, usedforsecurity=False).hexdigest() != file.md5:
+            raise ToolUnavailableError("the file from Google Drive arrived damaged")
+        return data
+
+
+class Storage(_Http):
+    """The private bucket, as an account that can add, read and delete there and no more."""
+
+    name = "Video storage"
+
+    def __init__(
+        self,
+        url: str,
+        bucket: str,
+        key: str,
+        email: str,
+        password: str,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        super().__init__(transport)
+        self._url, self._bucket, self._key = url, bucket, key
+        self._login = {"email": email, "password": password}
+        self._token, self._until = "", 0.0
+
+    async def _headers(self) -> dict[str, str]:
+        if time.time() > self._until:
+            body = await self._json(
+                "POST",
+                f"{self._url}/auth/v1/token",
+                params={"grant_type": "password"},
+                json=self._login,
+                headers={"apikey": self._key},
+            )
+            self._token = str(body["access_token"])
+            self._until = time.time() + int(body.get("expires_in", 3600)) - 120
+        return {"apikey": self._key, "Authorization": f"Bearer {self._token}"}
+
+    async def put(self, path: str, data: bytes) -> None:
+        """Store it. A file already there under this name is the same one: names come from
+        the content."""
+        headers = {**await self._headers(), "Content-Type": "video/mp4", "x-upsert": "false"}
+        url = f"{self._url}/storage/v1/object/{self._bucket}/{path}"
+        answer = await self._send("POST", url, content=data, headers=headers)
+        if answer.status_code >= 400 and "exists" not in answer.text.lower():
+            raise ToolError(f"Video storage refused the file (HTTP {answer.status_code})")
+
+    async def link(self, path: str, seconds: int) -> str:
+        url = f"{self._url}/storage/v1/object/sign/{self._bucket}/{path}"
+        body = await self._json(
+            "POST", url, json={"expiresIn": seconds}, headers=await self._headers()
+        )
+        at = body.get("signedURL")
+        if not isinstance(at, str) or not at.startswith("/object/"):
+            raise ToolError("Video storage gave no link")
+        return f"{self._url}/storage/v1{at}"
+
+    async def older_than(self, moment: datetime) -> list[str]:
+        url = f"{self._url}/storage/v1/object/list/{self._bucket}"
+        ask = {"prefix": "", "limit": 1000, "sortBy": {"column": "created_at", "order": "asc"}}
+        body = await self._json("POST", url, json=ask, headers=await self._headers())
+        return [
+            str(o["name"])
+            for o in body
+            if o.get("created_at") and datetime.fromisoformat(o["created_at"]) < moment
+        ]
+
+    async def delete(self, paths: list[str]) -> None:
+        url = f"{self._url}/storage/v1/object/{self._bucket}"
+        await self._json("DELETE", url, json={"prefixes": paths}, headers=await self._headers())

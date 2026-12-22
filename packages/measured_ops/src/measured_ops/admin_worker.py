@@ -64,6 +64,7 @@ log = logging.getLogger("measured_ops.admin_worker")
 
 POLL_S = 5.0
 RETRY_S = 15.0
+INTAKE_S = 120.0
 DIGEST_WINDOW = timedelta(hours=14)  # the longest gap between the two digests
 
 
@@ -118,6 +119,8 @@ class Wiring:
     agents: Sequence[Agent]
     executors: Executors | None = None
     checks: ActionChecks = no_checks
+    # Reads the post tickets, tells them what went out, deletes finished videos (ADR-0029).
+    intake: Callable[[], Awaitable[None]] | None = None
 
 
 # Built once per database session, from the open store: the orchestrator queues jobs in it.
@@ -221,11 +224,17 @@ async def _session(
             )
             log.info("worker: ready, %d agent(s)", len(wiring.agents))
             plans = any(a.name == ORCHESTRATOR for a in wiring.agents)
+            # Beside the loop: a slow download mustn't hold up an approval or a post.
+            chore = None if wiring.intake is None else _intake(wiring.intake, switch, stop)
+            beside = None if chore is None else asyncio.create_task(chore, name="intake")
             try:
                 await _loop(
                     settings, bridge, store, switch, lock, plans=plans, poll_s=poll_s, stop=stop
                 )
             finally:
+                if beside is not None:
+                    beside.cancel()
+                    await asyncio.gather(beside, return_exceptions=True)
                 await bridge.aclose()
     finally:
         with contextlib.suppress(Exception):
@@ -286,10 +295,24 @@ async def _digest(
     settings: WorkerSettings, inbox: Inbox, store: OpsStore, switch: KillSwitch
 ) -> None:
     digest = await build_digest(
-        inbox, prices=settings.prices, kill_switch=switch, window=DIGEST_WINDOW
+        inbox,
+        prices=settings.prices,
+        kill_switch=switch,
+        window=DIGEST_WINDOW,
+        scheduled=await store.scheduled(),
     )
     await store.add_digest(digest)
     log.info("worker: digest written (%d waiting, %d stopped)", digest.waiting, digest.stopped)
+
+
+async def _intake(
+    run: Callable[[], Awaitable[None]], switch: KillSwitch, stop: asyncio.Event
+) -> None:
+    while True:
+        if not await asyncio.to_thread(switch.engaged):
+            await _scheduled("intake", run())
+        if await _wait(stop, INTAKE_S):
+            return
 
 
 async def _scheduled(name: str, job: Awaitable[Any]) -> None:

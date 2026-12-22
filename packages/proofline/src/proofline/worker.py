@@ -9,11 +9,12 @@ import logging
 from measured_ops.admin_worker import Wire, Wiring
 from measured_ops.agent import Agent
 from measured_ops.checks import build_action_checks
+from measured_ops.intake import intake_from_env
 from measured_ops.judge_log import JudgeLog, judge_log_from_env
 from measured_ops.ops_store import AgentRow, PgOpsStore
 from measured_ops.planning import build_orchestrator, plan_config_from_env, with_task_assignment
 from measured_ops.posting import posting_facts_from_env
-from measured_ops.posting.buffer import buffer_channels
+from measured_ops.posting.buffer import buffer_channels, buffer_from_env
 from measured_ops.tools.config import tools_config_from_env
 from measured_ops.tools.errors import ToolConfigError
 from measured_ops.tools.mcp import executors_from_env
@@ -58,12 +59,20 @@ def build_wiring(deps: Deps) -> tuple[Wire, list[AgentRow], JudgeLog]:
     if plan is not None:
         rows.append(AgentRow(ORCHESTRATOR, "Orchestrator", "agent"))
 
+    intake = intake_from_env(facts)
+    buffer = (
+        buffer_from_env(facts)
+        if intake is not None and facts is not None and "buffer" in facts.connectors().values()
+        else None
+    )
+
     def wire(store: PgOpsStore) -> Wiring:
         agents: list[Agent] = [content]
         runs = executors
         if plan is not None and tools is not None:
             agents.append(build_orchestrator(tools, plan, jobs=store))
             runs = with_task_assignment(executors, store, plan)
-        return Wiring(agents, runs, build_action_checks(facts))
+        chore = None if intake is None else intake(store, buffer.live_link if buffer else None).run
+        return Wiring(agents, runs, build_action_checks(facts), chore)
 
     return wire, rows, judge_log

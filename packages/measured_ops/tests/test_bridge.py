@@ -96,7 +96,7 @@ async def bridge_on(
         graph = build_supervisor(
             kwargs.pop("agents", None) or [TriageStubAgent(jira), EchoAgent("approve_draft")],
             policy,
-            executors=triage_executors(jira),
+            executors=kwargs.pop("executors", None) or triage_executors(jira),
             kill_switch=switch,
             budget=kwargs.pop("budget", None),
             prices=load_model_prices(),

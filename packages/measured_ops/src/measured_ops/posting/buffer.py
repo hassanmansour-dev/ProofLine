@@ -257,6 +257,17 @@ class BufferPublisher:
             return "its message quotes the post, so it isn't shown"
         return message[:200] or "no reason given"
 
+    async def live_link(self, post_id: str) -> str | None:
+        """Where a post Buffer took can be seen. None until the network has it."""
+        if not _ID.match(post_id):
+            return None
+        query = (
+            f"query PostLink {{ post(input: {{ id: {json.dumps(post_id)} }}) {{ externalLink }} }}"
+        )
+        post = (await self._read(query, {})).get("post")
+        link = post.get("externalLink") if isinstance(post, dict) else None
+        return link if isinstance(link, str) and link.startswith("https://") else None
+
     async def read_metrics(self, ref: PublishedRef) -> PostMetrics | None:
         if ref.id is None or not _ID.match(ref.id):
             return None

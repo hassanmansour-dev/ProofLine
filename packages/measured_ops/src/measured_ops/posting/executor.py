@@ -1,5 +1,6 @@
 """`publish_post`'s executor (ADR-0025): check again, look, then publish at most once.
 
+0. A post with a time isn't sent before it, whoever asks (the bridge is what waits).
 1. A post whose success is on record is "already_applied"; nothing else runs.
 2. The checks run again: the config, or a link, may have changed since the approval.
    Any "hold" raises `PostHeldError` and nothing is sent.
@@ -17,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Mapping
+from datetime import UTC, datetime
 from typing import Any
 
 from measured_ops.posting.attempts import PublishAttempts, attempts_from_env
@@ -58,6 +60,8 @@ class PublishExecutor:
 
     async def run(self, params: Any) -> Execution:
         p: PublishParams = params
+        if p.due is not None and p.due > datetime.now(UTC):
+            raise PublishNotSentError("its time hasn't come, nothing was sent")
         connector = self.facts.channel(p.channel).connector
         if connector != p.connector:
             raise ScopeError(f"channel {p.channel!r} uses connector {connector}, not {p.connector}")

@@ -319,11 +319,12 @@ async def test_bad_post_inputs_fail_before_any_model_call(
 async def test_his_own_words_go_out_as_written_and_no_model_runs(tmp_path: Path) -> None:
     agent = _posting_agent(tmp_path)
     text = "First line.\n\nSecond line, exactly as I wrote it."
-    inputs = {"channel": "linkedin_page", "text": text, "video": VIDEO}
+    at = "2027-01-05T09:00:00-05:00"
+    inputs = {"channel": "linkedin_page", "text": text, "video": VIDEO, "post_at": at}
     task = Task(agent="content", goal="Post it.", inputs=inputs)
     out = await _app(agent).ainvoke(initial_ops_state(task), CFG)
     params = PUBLISH_POST.check(out["results"][0].actions[0])
-    assert (params.text, params.first_comment) == (text, None)
+    assert (params.text, params.first_comment, params.post_at) == (text, None, at)
     assert params.video is not None
     assert params.video.name == "episode.mp4"
     assert out["__interrupt__"]  # it still waits for his yes

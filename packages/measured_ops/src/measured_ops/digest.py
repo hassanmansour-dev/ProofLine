@@ -16,6 +16,7 @@ appear (they can be addresses).
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -99,10 +100,13 @@ async def build_digest(
     kill_switch: KillSwitch,
     now: datetime | None = None,
     window: timedelta = timedelta(hours=12),
+    scheduled: Mapping[str, str] | None = None,
 ) -> Digest:
     now = now or datetime.now(UTC)
     since = now - window
-    waiting = await inbox.list_pending()
+    dated = scheduled or {}  # approved already: action id → when it goes out
+    pending = await inbox.list_pending()
+    waiting = [i for i in pending if i.action_id not in dated]
     running = await inbox.in_progress()
     ready = await inbox.list_ready()
     stopped = [r for r in running if r.state == "stopped"]
@@ -119,6 +123,11 @@ async def build_digest(
         + (" · check failed" if i.eval is not None and not i.eval.passed else "")
         for i in waiting
     ] or ["- Nothing."]
+    if dated:
+        lines += ["", f"## Approved, waiting for their time ({len(dated)})"]
+        lines += [
+            f"- {_short(i.goal)} · {dated[i.action_id]}" for i in pending if i.action_id in dated
+        ]
     lines += ["", f"## Stopped ({len(stopped)}): Retry in the inbox"]
     lines += [f"- {_short(r.goal)} · {r.agent}" for r in stopped] or ["- Nothing."]
     failed = await inbox.failed_runs(now=now, window=window)

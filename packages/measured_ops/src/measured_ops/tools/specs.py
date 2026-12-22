@@ -29,10 +29,18 @@ import unicodedata
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from datetime import UTC, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, Self
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, JsonValue, model_validator
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    field_validator,
+    model_validator,
+)
 
 from measured_ops.agent import AgentContractError
 from measured_ops.contracts import NAME_PATTERN, PendingAction, RiskLevel
@@ -314,6 +322,21 @@ class PublishParams(_Params):
         pattern=r"^[^\r\n<>]+$",
         description="The video's title, for a platform that shows one (YouTube).",
     )
+    post_at: str | None = Field(
+        default=None, max_length=40, description="ISO time with its offset; unset: after his yes."
+    )
+
+    @property
+    def due(self) -> datetime | None:
+        """When it may go out, or None: right after the approval."""
+        return datetime.fromisoformat(self.post_at) if self.post_at else None
+
+    @field_validator("post_at")
+    @classmethod
+    def _a_moment(cls, value: str | None) -> str | None:
+        if value is not None and datetime.fromisoformat(value).utcoffset() is None:
+            raise ValueError("the time to post needs its UTC offset")
+        return value
 
     @model_validator(mode="after")
     def _publishable(self) -> Self:
@@ -339,7 +362,9 @@ class PublishPostSpec(ActionSpec[PublishParams]):
         kind = f"episode {params.episode}" if params.kind == "episode" else params.kind
         how = {
             "manual": "manual (nothing is sent, you copy and post it)",
-            "buffer": "buffer (published right after approval)",
+            "buffer": "buffer (published right after approval)"
+            if params.due is None
+            else "buffer (published at the time below, once approved)",
         }[params.connector]
         lines = [
             f"Post to {params.channel}",
@@ -354,6 +379,7 @@ class PublishPostSpec(ActionSpec[PublishParams]):
                 else []
             ),
             *([f"- Title: {params.title}"] if params.title else []),
+            *([f"- Goes out: {params.due:%A %Y-%m-%d %H:%M (%Z)}"] if params.due else []),
             "",
             "## Text",
             "",
