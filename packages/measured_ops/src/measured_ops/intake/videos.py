@@ -142,4 +142,8 @@ class VideoAsks:
         if ask.post_at is not None:
             lines.append(f"Post at: {ask.post_at.astimezone(self.config.zone):%Y-%m-%d %H:%M}")
         lines += ["Video: make it", f"Title: {title}", f"About: {one_line(ask.topic, 1000)}"]
+        named = [one_line(s, 500) for s in (ask.sources or "").split("\n") if s.strip()]
+        if named:
+            rule = "only these" if ask.sources_only else "these first"
+            lines += [f"Sources: {rule}", *(f"Source: {s}" for s in named)]
         return "\n\n".join([*lines, "Caption:", caption]).strip()

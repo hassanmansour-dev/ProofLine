@@ -1,7 +1,7 @@
 -- Measured Ops: a video he asks for in Ops. Apply after 0018, in the SQL editor of the portal's
 -- project. Safe to run twice. Deletes nothing.
 --
--- He gives a topic and ticks the platforms. The worker opens a Jira ticket for it, the video maker
+-- He gives a topic and ticks the platforms, and may name sources to work from. The worker opens a Jira ticket for it, the video maker
 -- writes a script there, and the script waits here for his yes. Only then is the video made. The
 -- finished video comes back as ordinary posts, each with its own approval: nothing here posts.
 --
@@ -31,6 +31,9 @@ create table if not exists ops.video_asks (
   created_at     timestamptz not null default now(),
   updated_at     timestamptz not null default now()
 );
+-- What to work from, one link or name a line. sources_only: nothing else may be used.
+alter table ops.video_asks add column if not exists sources text check (char_length(sources) between 1 and 2000);
+alter table ops.video_asks add column if not exists sources_only boolean not null default false;
 alter table ops.video_asks enable row level security;
 drop policy if exists worker_reads on ops.video_asks;
 create policy worker_reads on ops.video_asks for select to ops_worker using (true);
@@ -56,16 +59,19 @@ drop trigger if exists video_asks_guard on ops.video_asks;
 create trigger video_asks_guard before update on ops.video_asks
   for each row execute function ops.guard_video_ask();
 
-create or replace function public.ops_video_ask(p_topic text, p_channels text[], p_caption text, p_title text, p_post_at timestamptz)
+drop function if exists public.ops_video_ask(text, text[], text, text, timestamptz);  -- the first version, without sources
+create or replace function public.ops_video_ask(p_topic text, p_channels text[], p_caption text, p_title text, p_post_at timestamptz,
+                                                p_sources text, p_sources_only boolean)
   returns text language plpgsql security definer set search_path = '' as $$
-declare v_channels text[];
+declare v_channels text[]; v_sources text := nullif(btrim(coalesce(p_sources, '')), '');
 begin
   if not public.is_waitlist_admin() then raise exception 'denied' using errcode = '42501'; end if;
   select array_agg(distinct c) into v_channels from unnest(p_channels) c;
   if p_post_at is not null and not (p_post_at > now() and p_post_at < now() + interval '28 days') then return 'bad_time'; end if;
   if (select count(*) from ops.video_asks where state not in ('made', 'stopped')) >= 10 then return 'too_many'; end if;
-  insert into ops.video_asks (topic, channels, caption, title, post_at)
-  values (btrim(p_topic), v_channels, nullif(btrim(coalesce(p_caption, '')), ''), nullif(btrim(coalesce(p_title, '')), ''), p_post_at);
+  insert into ops.video_asks (topic, channels, caption, title, post_at, sources, sources_only)
+  values (btrim(p_topic), v_channels, nullif(btrim(coalesce(p_caption, '')), ''), nullif(btrim(coalesce(p_title, '')), ''), p_post_at,
+          v_sources, v_sources is not null and coalesce(p_sources_only, false));
   return 'recorded';
 end $$;
 
@@ -104,5 +110,5 @@ begin
   return 'recorded';
 end $$;
 
-revoke all on function public.ops_video_ask(text, text[], text, text, timestamptz), public.ops_videos(), public.ops_video_decide(uuid, text, text, text) from public, anon;
-grant execute on function public.ops_video_ask(text, text[], text, text, timestamptz), public.ops_videos(), public.ops_video_decide(uuid, text, text, text) to authenticated;
+revoke all on function public.ops_video_ask(text, text[], text, text, timestamptz, text, boolean), public.ops_videos(), public.ops_video_decide(uuid, text, text, text) from public, anon;
+grant execute on function public.ops_video_ask(text, text[], text, text, timestamptz, text, boolean), public.ops_videos(), public.ops_video_decide(uuid, text, text, text) to authenticated;
