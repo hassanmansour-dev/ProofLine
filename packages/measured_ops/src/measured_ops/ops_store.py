@@ -478,6 +478,11 @@ class PgOpsStore:
         )
         return {r[0]: "posted" if r[1] else "open" for r in rows if r[1] or r[2]}
 
+    async def jira_on(self) -> bool:
+        """His switch in /admin: off, no ticket is read. What is queued already goes on."""
+        row = await self._one("select jira_on from ops.controls where id")
+        return row is not None and row[0]
+
     async def show_tickets(self, tickets: Sequence[TicketRow]) -> None:
         """What /admin says about each ticket. The ones no longer listed go."""
         async with self._pool.connection() as conn, conn.transaction():

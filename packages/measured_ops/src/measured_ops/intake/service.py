@@ -65,7 +65,8 @@ class Intake:
     async def run(self) -> None:
         if self.jira is not None:
             await self._step("telling tickets", self._tell(self.jira))
-            await self._step("reading tickets", self._read(self.jira))
+            if await self.store.jira_on():
+                await self._step("reading tickets", self._read(self.jira))
         if self.storage is not None and time.monotonic() >= self._clean_at:
             self._clean_at = time.monotonic() + CLEAN_S
             await self._step("deleting finished videos", self._clean(self.storage))

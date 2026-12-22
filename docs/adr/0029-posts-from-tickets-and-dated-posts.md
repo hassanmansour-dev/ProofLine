@@ -27,7 +27,9 @@ in Drive.
 6. **A stored video is deleted** a day after its last job ends, or once he marks a post made by
    hand as done. The day is for Buffer, which fetches the file after it says yes.
 7. **The ticket gets one comment per post**, with the link once Buffer knows it.
-8. **A missing video is made elsewhere.** The worker waits for a file named after the ticket.
+8. **Jira is a second way in, with a switch.** `/admin` can turn it off: no ticket is read, and
+   everything can be queued there by hand. Posts already queued from a ticket go on.
+9. **A missing video is made elsewhere.** The worker waits for a file named after the ticket.
 
 ## Consequences
 - Jira is read over its REST API with a personal token, beside the MCP tools the agents use:
