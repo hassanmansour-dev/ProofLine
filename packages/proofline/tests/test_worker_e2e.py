@@ -94,7 +94,7 @@ async def test_from_a_typed_job_to_a_post_he_marked_as_posted(
         [item] = await _until(db.queue)
         assert (item["type"], item["target"]) == ("publish_post", "post:linkedin_page")
         assert item["params"]["connector"] == "manual"
-        assert len(item["checks"]) == 10
+        assert len(item["checks"]) == 11
         assert {c["level"] for c in item["checks"]} <= {"ok", "warn"}, item["checks"]
         assert db.decide(item, True) == "recorded"
 

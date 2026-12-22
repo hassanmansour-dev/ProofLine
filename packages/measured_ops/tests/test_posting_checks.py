@@ -6,7 +6,7 @@ from typing import Any
 
 import pytest
 from ops_fakes import make_action
-from posting_fakes import FakeLinks, facts, post
+from posting_fakes import VIDEO, FakeLinks, facts, post
 from pydantic import ValidationError
 
 from measured_ops.checks import build_action_checks
@@ -28,6 +28,7 @@ IDS = [
     "hashtags",
     "french",
     "channel",
+    "video",
 ]
 
 
@@ -43,6 +44,20 @@ async def _check(
 
 async def test_a_clean_post_passes_everything() -> None:
     assert {c.level for c in await check_post(post(), facts(), FakeLinks())} == {"ok"}
+
+
+@pytest.mark.parametrize(
+    ("params", "level"),
+    [
+        ({}, "ok"),
+        ({"video": VIDEO}, "warn"),  # his to watch
+        ({"video": {**VIDEO, "size": 200_000_001}}, "hold"),
+        ({"video": VIDEO, "channel": "newsletter"}, "hold"),
+    ],
+)
+async def test_video(params: dict[str, Any], level: str) -> None:
+    checks = {c.id: c for c in await check_post(post(**params), facts(), FakeLinks())}
+    assert checks["video"].level == level
 
 
 FOOTER = "1 Demo Street, Exampleville\nhttps://example.com/unsubscribe"

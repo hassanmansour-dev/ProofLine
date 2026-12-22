@@ -117,6 +117,9 @@ class BufferConfig(_Model):
     enabled: bool = False
     api_key_env: str = Field(default="BUFFER_API_KEY", pattern=ENV_NAME)
     organization_id_env: str = Field(default="BUFFER_ORGANIZATION_ID", pattern=ENV_NAME)
+    first_comments: bool = Field(
+        default=True, description="false on a plan without them: he adds the comment by hand."
+    )
 
 
 class PostingFacts(_Model):

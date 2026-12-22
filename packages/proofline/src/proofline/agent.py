@@ -8,6 +8,9 @@ LinkedIn text, with the sources' links as the first comment. That one is publish
 executor once Hassan approves it. The agent is given the channels and their connectors; it
 reads no config itself.
 
+With `text` as well, the words are his: they are proposed exactly as given and no model runs.
+`video` goes with either: the post's one uploaded video.
+
 Without a channel: one action per topic, `approve_draft`, whose preview holds the LinkedIn post, the
 1-minute clip script and the lesson outline (`render.approve_draft_preview`). It
 **never publishes**: approving it only moves it to `ready`; no executor is ever
@@ -75,10 +78,14 @@ def _post_settings(task: Task, channels: Mapping[str, str]) -> dict[str, Any] | 
     without a `channel`: the draft is pasted by hand (`approve_draft`)."""
     channel = _optional_text_input(task, "channel")
     if channel is None:
+        if task.inputs.get("video") is not None:
+            raise ValueError("a video needs a channel to go to")
         return None
     if channel not in channels:
         raise ValueError(f"task input 'channel' is not a configured channel: {channel!r}")
-    optional = {k: task.inputs[k] for k in ("language", "kind", "episode") if k in task.inputs}
+    optional = {
+        k: task.inputs[k] for k in ("language", "kind", "episode", "video") if k in task.inputs
+    }
     try:
         params = PublishParams.model_validate(
             {"channel": channel, "connector": channels[channel], "text": "x", **optional}
@@ -87,6 +94,27 @@ def _post_settings(task: Task, channels: Mapping[str, str]) -> dict[str, Any] | 
         reasons = "; ".join(e["msg"] for e in exc.errors(include_input=False))
         raise ValueError(f"task inputs for the post are not valid: {reasons}") from None
     return params.model_dump(exclude={"text", "first_comment"})
+
+
+def _own_words(task: Task, text: str, channels: Mapping[str, str]) -> AgentResult:
+    """A post he wrote himself. A revision would have to change his words, so there is none."""
+    if task.feedback:
+        raise ValueError("this text is yours, so no agent rewrites it: queue the new version")
+    post = _post_settings(task, channels)
+    if post is None:
+        raise ValueError("a post in your own words needs a channel to go to")
+    try:
+        params = PublishParams(**post, text=text)
+    except ValidationError as exc:
+        reasons = "; ".join(e["msg"] for e in exc.errors(include_input=False))
+        raise ValueError(f"the text can't be a post: {reasons}") from None
+    return AgentResult(
+        task_id=task.id,
+        agent=AGENT_NAME,
+        status="succeeded",
+        summary="A post in his own words. No model was called.",
+        actions=(PUBLISH_POST.propose(task.id, params, risk_level="high"),),
+    )
 
 
 IN_FRENCH = "French-speaking readers: write every part in French, as French written first"
@@ -129,6 +157,9 @@ class ContentAgent:
                 await setup_log(judge_log)
                 log_ready = True
             try:
+                own_text = _optional_text_input(task, "text")
+                if own_text is not None:
+                    return {"result": _own_words(task, own_text, channels)}
                 topic = _text_input(task, "topic")
                 audience = _text_input(task, "audience")
                 previous_preview = _optional_text_input(task, "previous_preview")
