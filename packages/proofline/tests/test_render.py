@@ -1,6 +1,16 @@
 from __future__ import annotations
 
-from proofline.render import revision_context, script_markdown, sources_block
+import pytest
+
+from proofline.render import (
+    plain_text,
+    post_text,
+    revision_context,
+    revision_text,
+    script_markdown,
+    sources_block,
+    sources_comment,
+)
 from proofline.schemas import Source
 from tests.fakes import make_critique, make_draft, make_notes
 
@@ -166,3 +176,63 @@ def test_previous_preview_loses_its_sources_and_citation_marks() -> None:
     assert "[S2]" not in ctx
     assert "## Clip script" in ctx  # the rest of the preview stays
     assert make_draft().call_to_action in ctx
+
+
+# ── publish_post (ADR-0025) ───────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("markdown", "plain"),
+    [
+        ("## Heading\nText", "Heading\nText"),
+        ("**Bold** and *soft* and __both__ and _one_", "Bold and soft and both and one"),
+        ("- one\n* two", "\u2022 one\n\u2022 two"),
+        ("Run `uv sync` now", "Run uv sync now"),
+        ("See [the page](https://example.com/a_b_c)", "See the page (https://example.com/a_b_c)"),
+        ("A claim [S1]. Another [S2, S5], and [S1][S4].", "A claim. Another, and."),
+        ("#agents stay, snake_case_names too, 2 * 3 * 4", None),
+        ("> quoted\n---\nafter", "quoted\n\nafter"),
+    ],
+)
+def test_plain_text(markdown: str, plain: str | None) -> None:
+    assert plain_text(markdown) == (markdown if plain is None else plain)
+
+
+def test_post_text_splits_long_paragraphs_between_sentences() -> None:
+    sentence = "This sentence is about sixty characters long, give or take. "
+    text = post_text(make_draft(body=sentence * 12))
+    paragraphs = text.split("\n\n")
+    assert all(len(p) <= 280 for p in paragraphs)
+    assert " ".join(paragraphs).count("give or take.") == 12
+
+
+def test_sources_comment_gives_cited_https_links_only() -> None:
+    notes = make_notes()
+    cited = [
+        Source(id="S1", url="https://example.com/a", title="Web text", content="x"),
+        Source(id="S2", url="http://example.com/b", title="t", content="x"),
+        Source(id="S3", url="https://example.com/c", title="t", content="x"),
+        Source(id="S4", url="https://example.com/not-cited", title="t", content="x"),
+    ]
+    notes = notes.model_copy(update={"sources": cited})
+    comment = sources_comment(make_draft(), notes)
+    assert comment == "Sources:\nhttps://example.com/a\nhttps://example.com/c"
+    assert sources_comment(make_draft(cited=[]).model_copy(update={"hook": "No."}), notes) is None
+    long = [
+        Source(id=f"S{i}", url=f"https://example.com/{i}{'a' * 600}", title="t", content="x")
+        for i in (1, 2, 3)
+    ]
+    comment = sources_comment(make_draft(), notes.model_copy(update={"sources": long}))
+    assert comment is not None
+    assert len(comment) <= 1250
+
+
+def test_a_rejected_post_is_revised_from_its_text_alone() -> None:
+    preview = (
+        "Post to linkedin_page\n- Connector: manual\n\n## Text\n\nOld hook.\n\n"
+        "## First comment\n\nSources:\nhttps://example.com/a"
+    )
+    text = revision_text(preview)
+    assert "Old hook." in text
+    assert "Connector" not in text
+    assert "example.com" not in text

@@ -3,7 +3,12 @@
     Task(agent="content", inputs={topic, audience}) ──▶ planner → researcher →
     writer ⇄ critic → finalizer ──▶ AgentResult(actions=[approve_draft])
 
-One action per topic, `approve_draft`, whose preview holds the LinkedIn post, the
+With `channel` in the inputs it proposes one `publish_post` instead (ADR-0025): the plain
+LinkedIn text, with the sources' links as the first comment. That one is published by its
+executor once Hassan approves it. The agent is given the channels and their connectors; it
+reads no config itself.
+
+Without a channel: one action per topic, `approve_draft`, whose preview holds the LinkedIn post, the
 1-minute clip script and the lesson outline (`render.approve_draft_preview`). It
 **never publishes**: approving it only moves it to `ready`; no executor is ever
 registered for this type, and Hassan pastes the post himself (ADR-0019).
@@ -21,17 +26,20 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Mapping
 from typing import Any, TypedDict
 
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
+from pydantic import ValidationError
 
 from measured_ops import AgentResult, PendingAction, Task
 from measured_ops.agent import AgentGraph, AgentInput, AgentOutput
 from measured_ops.judge_log import JudgeLog, NullJudgeLog, setup_log
+from measured_ops.tools.specs import PUBLISH_POST, PublishParams
 from proofline.context import Deps
 from proofline.graph import build_graph
-from proofline.render import approve_draft_preview
+from proofline.render import approve_draft_preview, post_text, sources_comment
 from proofline.state import initial_state
 
 log = logging.getLogger("proofline.agent")
@@ -62,18 +70,49 @@ def _text_input(task: Task, key: str) -> str:
     return value.strip()
 
 
+def _post_settings(task: Task, channels: Mapping[str, str]) -> dict[str, Any] | None:
+    """The `publish_post` params the task sets, checked before anything is paid for. None
+    without a `channel`: the draft is pasted by hand (`approve_draft`)."""
+    channel = _optional_text_input(task, "channel")
+    if channel is None:
+        return None
+    if channel not in channels:
+        raise ValueError(f"task input 'channel' is not a configured channel: {channel!r}")
+    optional = {k: task.inputs[k] for k in ("language", "kind", "episode") if k in task.inputs}
+    try:
+        params = PublishParams.model_validate(
+            {"channel": channel, "connector": channels[channel], "text": "x", **optional}
+        )
+    except ValidationError as exc:
+        reasons = "; ".join(e["msg"] for e in exc.errors(include_input=False))
+        raise ValueError(f"task inputs for the post are not valid: {reasons}") from None
+    return params.model_dump(exclude={"text", "first_comment"})
+
+
+IN_FRENCH = "French-speaking readers: write every part in French, as French written first"
+
+
 class ContentAgent:
-    """Conforms to `measured_ops.Agent`."""
+    """Conforms to `measured_ops.Agent`. `channels`: posting channel alias → its connector
+    (`PostingFacts.connectors()`); empty means it only proposes `approve_draft`."""
 
     name = AGENT_NAME
 
-    def __init__(self, deps: Deps, judge_log: JudgeLog | None = None) -> None:
+    def __init__(
+        self,
+        deps: Deps,
+        judge_log: JudgeLog | None = None,
+        *,
+        channels: Mapping[str, str] | None = None,
+    ) -> None:
         self.deps = deps
+        self.channels = dict(channels or {})
         self.judge_log: JudgeLog = NullJudgeLog() if judge_log is None else judge_log
 
     def build(self) -> AgentGraph:
         deps = self.deps
         judge_log = self.judge_log
+        channels = self.channels
         # No checkpoints of its own: its state types aren't in the supervisor's serde
         # allowlist, so a cut-off run must restart, not resume from an unreadable
         # checkpoint. It still gets the thread id and callbacks from the supervisor.
@@ -93,8 +132,12 @@ class ContentAgent:
                 topic = _text_input(task, "topic")
                 audience = _text_input(task, "audience")
                 previous_preview = _optional_text_input(task, "previous_preview")
+                post = _post_settings(task, channels)
             except ValueError as exc:
                 return {"result": _failed(task, str(exc))}
+
+            if post is not None and post["language"] == "fr":
+                audience = f"{audience}. {IN_FRENCH}"
 
             settings = deps.settings
             inputs = initial_state(
@@ -114,13 +157,27 @@ class ContentAgent:
             out = await pipeline.ainvoke(inputs, cfg, context=deps)
 
             final = out["final_script"]
-            action = PendingAction(
-                task_id=task.id,
-                type=APPROVE_DRAFT,
-                target=TARGET,
-                preview=approve_draft_preview(out["draft"], out["research_notes"], out["outline"]),
-                risk_level="medium",
-            )
+            if post is None:
+                action = PendingAction(
+                    task_id=task.id,
+                    type=APPROVE_DRAFT,
+                    target=TARGET,
+                    preview=approve_draft_preview(
+                        out["draft"], out["research_notes"], out["outline"]
+                    ),
+                    risk_level="medium",
+                )
+            else:
+                try:
+                    params = PublishParams(
+                        **post,
+                        text=post_text(out["draft"]),
+                        first_comment=sources_comment(out["draft"], out["research_notes"]),
+                    )
+                except ValidationError as exc:
+                    reasons = "; ".join(e["msg"] for e in exc.errors(include_input=False))
+                    return {"result": _failed(task, f"the draft can't be a post: {reasons}")}
+                action = PUBLISH_POST.propose(task.id, params, risk_level="high")
             revisions = final.revision_count
             score = (
                 "no critic score"
