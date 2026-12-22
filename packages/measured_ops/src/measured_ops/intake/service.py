@@ -21,6 +21,7 @@ from pydantic import ValidationError
 from measured_ops.intake.clients import Drive, DriveFile, Jira, RawTicket, Storage
 from measured_ops.intake.config import IntakeConfig, load_intake_config
 from measured_ops.intake.ticket import PostTicket, TicketProblem, read_ticket
+from measured_ops.intake.videos import VideoAsks
 from measured_ops.ops_store import PgOpsStore, TicketRow, UntoldPost
 from measured_ops.posting.checks import SHAPE as VIDEO_ONLY
 from measured_ops.posting.facts import PostingFacts
@@ -61,10 +62,12 @@ class Intake:
         self.jira, self.drive, self.storage = jira, drive, storage
         self.find_link, self.now = find_link, now
         self._clean_at = 0.0
+        self.videos = VideoAsks(config, store, jira)
 
     async def run(self) -> None:
         if self.jira is not None:
             await self._step("telling tickets", self._tell(self.jira))
+            await self._step("moving videos along", self.videos.run())
             if await self.store.jira_on():
                 await self._step("reading tickets", self._read(self.jira))
         if self.storage is not None and time.monotonic() >= self._clean_at:

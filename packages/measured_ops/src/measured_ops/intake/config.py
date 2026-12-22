@@ -27,6 +27,12 @@ class JiraSection(_Model):
     site: str = Field(pattern=HTTPS)
     project: str = Field(pattern=PROJECT_KEY)
     label: str = Field(pattern=LABEL_PATTERN, description="Only tickets with it are read.")
+    video_label: str = Field(
+        default="video-ask",
+        pattern=LABEL_PATTERN,
+        description="On a ticket opened for a video he asked for, until it is closed.",
+    )
+    issue_type: str = Field(default="Task", pattern=r"^[A-Za-z][A-Za-z ]{0,39}$")
     email_env: str = Field(default="JIRA_EMAIL", pattern=ENV_NAME)
     token_env: str = Field(default="JIRA_API_TOKEN", pattern=ENV_NAME)
 
