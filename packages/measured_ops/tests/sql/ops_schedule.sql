@@ -6,7 +6,7 @@
 --                 he approved that has not gone out yet.
 --   ops_worker    writes ops.tickets, and adds and removes rows of ops.media (it still cannot
 --                 change one). It still cannot write a decision.
---   the storage account ops-worker@sanovinci.com (Authentication > Users > Add user): adds, reads
+--   the storage account ops-worker@example.com (Authentication > Users > Add user): adds, reads
 --                 and deletes files in the ops-media bucket, and nothing else.
 
 create table if not exists ops.tickets (                     -- the Jira tickets the worker sees now
@@ -31,7 +31,7 @@ grant insert, delete on ops.media to ops_worker;
 
 create or replace function public.is_ops_storage() returns boolean
   language sql stable set search_path = '' as $$
-  select coalesce(c ->> 'email', '') = 'ops-worker@sanovinci.com' and not coalesce((c ->> 'is_anonymous')::boolean, false)
+  select coalesce(c ->> 'email', '') = 'ops-worker@example.com' and not coalesce((c ->> 'is_anonymous')::boolean, false)
   from (select nullif(current_setting('request.jwt.claims', true), '')::jsonb) x(c);
 $$;
 drop policy if exists ops_media_worker_adds on storage.objects;
