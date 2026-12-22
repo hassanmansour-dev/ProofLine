@@ -1311,6 +1311,7 @@ name = "measured-ops"
 version = "0.0.1"
 source = { editable = "packages/measured_ops" }
 dependencies = [
+    { name = "httpx" },
     { name = "langchain-core" },
     { name = "langgraph" },
     { name = "measured-evals" },
@@ -1336,6 +1337,7 @@ tools = [
 [package.metadata]
 requires-dist = [
     { name = "fastapi", marker = "extra == 'inbox'", specifier = ">=0.156" },
+    { name = "httpx", specifier = ">=0.28" },
     { name = "itsdangerous", marker = "extra == 'inbox'", specifier = ">=2.2" },
     { name = "jinja2", marker = "extra == 'inbox'", specifier = ">=3.1" },
     { name = "langchain-core", specifier = ">=1.6" },

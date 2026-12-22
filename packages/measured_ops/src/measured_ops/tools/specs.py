@@ -6,11 +6,13 @@ and the preview are rendered here from the params. The supervisor's eval node re
 every executable action with `spec.check(action)`, so an agent can't show the human one
 thing and have the executor run another: what's approved is exactly what runs.
 
-Two types in C5, both from docs/PLAN.md:
+Two types in C5, both from docs/PLAN.md, and one for posting:
 - `triage_ticket` (policy: auto in the demo): move a Jira issue to a status, add or
   remove labels, set its priority. Only issues of the configured projects.
 - `schedule_calendar_block` (policy: approval, per C3): put one block on a configured
   calendar. Personal calendars only: the config holds aliases for them, never work ones.
+- `publish_post` (policy: approval, and no table can say auto; ADR-0025): publish one text on
+  one configured channel. The preview holds every character that would be sent.
 """
 
 from __future__ import annotations
@@ -21,9 +23,9 @@ import json
 import re
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, timedelta
-from typing import Any, Self
+from typing import Any, Literal, Self
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
@@ -41,10 +43,12 @@ APPROVE_DRAFT = "approve_draft"  # never executed (ADR-0019): no spec, no execut
 
 @dataclass(frozen=True)
 class ToolScope:
-    """What the executors may touch: Jira project keys and calendar aliases (from config)."""
+    """What the executors may touch: Jira projects, calendars, posting channels (from config)."""
 
     jira_projects: frozenset[str] = frozenset()
     calendars: frozenset[str] = frozenset()
+    # posting channel alias → its connector (ADR-0025): both are what the human approved
+    posting_channels: Mapping[str, str] = field(default_factory=dict)
 
 
 class _Params(BaseModel):
@@ -236,10 +240,88 @@ class CalendarBlockSpec(ActionSpec[BlockParams]):
             raise ScopeError(f"calendar {params.calendar!r} is not in the config")
 
 
+POST_TEXT_MAX = 3000
+FIRST_COMMENT_MAX = 1250  # LinkedIn's limit for a first comment, in Buffer's reference
+# Control, zero-width and text-direction characters (but newline and tab): text the human
+# can't see, or sees in another order than the reader does.
+_UNSEEN = re.compile(
+    r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u200b\u200c\u200e\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]"
+)
+
+
+class PublishParams(_Params):
+    """One post on one configured channel, exactly as it goes out (ADR-0025)."""
+
+    channel: str = Field(pattern=NAME_PATTERN, description="Channel alias from the config.")
+    connector: Literal["manual", "buffer"]
+    text: str = Field(min_length=1, max_length=POST_TEXT_MAX)
+    first_comment: str | None = Field(default=None, min_length=1, max_length=FIRST_COMMENT_MAX)
+    language: Literal["en", "fr"] = "en"
+    kind: Literal["post", "episode", "book"] = "post"
+    episode: int | None = Field(default=None, ge=1, le=10_000)
+
+    @model_validator(mode="after")
+    def _publishable(self) -> Self:
+        if (self.kind == "episode") != (self.episode is not None):
+            raise ValueError("an episode post has an episode number, and no other post does")
+        if _UNSEEN.search(self.text) or _UNSEEN.search(self.first_comment or ""):
+            raise ValueError("control, zero-width or text-direction characters can't be reviewed")
+        return self
+
+
+class PublishPostSpec(ActionSpec[PublishParams]):
+    type = "publish_post"
+    params_model = PublishParams
+
+    def target(self, params: PublishParams) -> str:
+        return f"post:{params.channel}"
+
+    def preview(self, params: PublishParams) -> str:
+        kind = f"episode {params.episode}" if params.kind == "episode" else params.kind
+        how = {
+            "manual": "manual (nothing is sent, you copy and post it)",
+            "buffer": "buffer (published right after approval)",
+        }[params.connector]
+        lines = [
+            f"Post to {params.channel}",
+            f"- Connector: {how}",
+            f"- Language: {'French' if params.language == 'fr' else 'English'}",
+            f"- Kind: {kind}",
+            f"- Length: {len(params.text)} characters",
+            f"- First comment: {'yes, below' if params.first_comment else 'none'}",
+            "",
+            "## Text",
+            "",
+            params.text,
+        ]
+        if params.first_comment:
+            lines += ["", "## First comment", "", params.first_comment]
+        return "\n".join(lines)
+
+    def identity(self, params: PublishParams) -> dict[str, Any]:
+        # The same text on the same channel is the same post: a new first comment or a new
+        # connector must not publish it a second time.
+        return {"channel": params.channel, "text": params.text}
+
+    def check_scope(self, params: PublishParams, scope: ToolScope) -> None:
+        connector = scope.posting_channels.get(params.channel)
+        if connector is None:
+            raise ScopeError(f"channel {params.channel!r} is not in the posting config")
+        if connector != params.connector:
+            raise ScopeError(
+                f"channel {params.channel!r} uses connector {connector}, not {params.connector}"
+            )
+
+
 TRIAGE = TriageSpec()
 CALENDAR_BLOCK = CalendarBlockSpec()
+PUBLISH_POST = PublishPostSpec()
 
 # Every executable type. A type here never runs without a configured executor (the
 # supervisor fails loudly); a type not here is never executed ("manual" outcome).
-SPECS: dict[str, ActionSpec[Any]] = {TRIAGE.type: TRIAGE, CALENDAR_BLOCK.type: CALENDAR_BLOCK}
+SPECS: dict[str, ActionSpec[Any]] = {
+    TRIAGE.type: TRIAGE,
+    CALENDAR_BLOCK.type: CALENDAR_BLOCK,
+    PUBLISH_POST.type: PUBLISH_POST,
+}
 assert APPROVE_DRAFT not in SPECS  # ADR-0019

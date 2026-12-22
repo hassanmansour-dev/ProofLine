@@ -23,6 +23,8 @@ run_evals = "auto"
 publish_public = "approval"
 # a content draft Hassan approves on the phone and pastes himself; never executed (ADR-0019)
 approve_draft = "approval"
+# one post on one configured channel, published after his yes (ADR-0025); "auto" is refused
+publish_post = "approval"
 # a block on a personal calendar: Hassan approves each one (C3 review; C5, ADR-0022)
 schedule_calendar_block = "approval"
 deploy_production = "approval"

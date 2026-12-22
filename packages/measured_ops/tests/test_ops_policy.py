@@ -24,6 +24,7 @@ AUTO = [
 APPROVAL = [
     "publish_public",
     "approve_draft",  # C8: the content agent's draft, never executed (ADR-0019)
+    "publish_post",  # ADR-0025: one post on one channel
     "schedule_calendar_block",  # C3 review, C5: each calendar block is approved
     "deploy_production",
     "spend_money",

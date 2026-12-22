@@ -52,7 +52,8 @@ log = logging.getLogger("measured_ops.tools")
 
 @dataclass(frozen=True)
 class Execution:
-    status: Literal["applied", "already_applied"]
+    # "manual": the executor ran and changed nothing; a human does it (ADR-0025)
+    status: Literal["applied", "already_applied", "manual"]
     detail: str
     ref: str | None = None
 

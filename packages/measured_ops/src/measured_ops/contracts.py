@@ -174,7 +174,8 @@ class ActionOutcome(_Model):
     - "applied": the executor changed something (e.g. moved the ticket);
     - "already_applied": the change was already in place (a revision re-proposing an
       approved action, or a retry after a crash between the write and the checkpoint);
-    - "manual": nothing runs this type (e.g. `approve_draft`, pasted by hand, ADR-0019).
+    - "manual": nothing runs this type (e.g. `approve_draft`, pasted by hand, ADR-0019), or
+      a `publish_post` on a channel whose connector is manual (ADR-0025).
 
     A failed execution is not an outcome: the node raises and the run stops, loudly.
     """
