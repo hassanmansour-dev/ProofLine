@@ -33,6 +33,10 @@ class InputState(TypedDict):
     # the rejected action's preview, carried by the revision Task (ADR-0019): what the
     # writer revises from when there's no draft in state yet. Nothing here writes it.
     previous_preview: NotRequired[str | None]
+    # what he named to work from (ADR-0031): links, and text he pasted. Nothing here writes them.
+    sources: NotRequired[list[str]]
+    source_text: NotRequired[str | None]
+    sources_only: NotRequired[bool]
 
 
 class ScriptState(TypedDict, total=False):
@@ -52,6 +56,9 @@ class ScriptState(TypedDict, total=False):
     score: float | None
     feedback: str | None  # input, see InputState
     previous_preview: str | None  # input, see InputState
+    sources: list[str]  # input, see InputState
+    source_text: str | None  # input, see InputState
+    sources_only: bool  # input, see InputState
     # finalizer
     final_script: FinalScript
     # append-only audit trail (writer, critic)
@@ -65,6 +72,9 @@ def initial_state(
     *,
     feedback: str | None = None,
     previous_preview: str | None = None,
+    sources: list[str] | None = None,
+    source_text: str | None = None,
+    sources_only: bool = False,
 ) -> ScriptState:
     """A new run's state: the inputs plus a default for every field later steps use.
     `feedback` and `previous_preview` come from a revision Task (ADR-0019)."""
@@ -77,6 +87,9 @@ def initial_state(
         score=None,
         feedback=feedback,
         previous_preview=previous_preview,
+        sources=list(sources or []),
+        source_text=source_text,
+        sources_only=sources_only,
         history=[],
     )
 

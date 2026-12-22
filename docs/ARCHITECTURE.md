@@ -104,7 +104,8 @@ Every node: `async def node(state: ScriptState, runtime: Runtime[Deps]) -> dict`
 **planner** — reads `topic, audience, run_config`. One structured LLM call →
 `Outline`. Prompt gets the brand name and word limit.
 
-**researcher** — reads `topic, outline, run_config`. Calls
+**researcher** — reads `topic, outline, run_config` (+ `sources, source_text, sources_only`:
+when a task names sources they go first, or are the only ones read, ADR-0031). Calls
 `deps.researcher.research(topic, outline, run_config)` (the `Researcher` port) and
 then drops findings that cite unknown source ids, so every implementation gets that
 guarantee (ADR-0007). Wired with `researcher.RETRY_POLICY` (3 attempts, retries only
@@ -142,7 +143,7 @@ the critic runs.
 
 ## 6. Dependencies (runtime context)
 
-`context.py`: `Deps(settings, llm: StructuredLLM, researcher: Researcher)`, passed as
+`context.py`: `Deps(settings, llm: StructuredLLM, researcher: Researcher, reader: SourceReader | None)`, passed as
 `graph.ainvoke(..., context=deps)`. Nodes read `runtime.context`; nothing imports a
 client at module level (ADR-0003). Tests build `Deps` with `FakeLLM`, and with
 `StubResearcher` or a `WebResearcher` over `FakeSearch`.

@@ -63,3 +63,40 @@ class TavilySearch:
             for r in response.get("results", [])
             if r.get("url")
         ]
+
+
+class SourceReader(Protocol):
+    """Reads the pages someone named (ADR-0031). A page that can't be read is left out."""
+
+    async def read(self, urls: list[str]) -> list[SearchResult]: ...
+
+
+class TavilyReader:
+    """The same service as the search, asked for whole pages. The worker itself opens no
+    link it is given."""
+
+    def __init__(self, api_key: str | None = None) -> None:
+        from tavily import AsyncTavilyClient
+
+        key = api_key or os.environ.get("TAVILY_API_KEY")
+        if not key:
+            raise RuntimeError("TAVILY_API_KEY is not set (see .env.example)")
+        self._client = AsyncTavilyClient(api_key=key)
+
+    async def read(self, urls: list[str]) -> list[SearchResult]:
+        import httpx
+        from tavily.errors import TimeoutError as TavilyTimeoutError
+
+        try:
+            response: dict[str, Any] = await self._client.extract(urls=urls, format="text")
+        except (TavilyTimeoutError, httpx.TransportError) as exc:
+            raise SearchUnavailableError(f"tavily: {exc!r}") from exc
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code >= 500:
+                raise SearchUnavailableError(f"tavily: HTTP {exc.response.status_code}") from exc
+            raise
+        return [
+            SearchResult(url=r["url"], title=r.get("title") or r["url"], content=r["raw_content"])
+            for r in response.get("results", [])
+            if r.get("url") and (r.get("raw_content") or "").strip()
+        ]

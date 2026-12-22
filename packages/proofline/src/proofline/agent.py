@@ -43,6 +43,7 @@ from measured_ops.tools.specs import PUBLISH_POST, PublishParams
 from proofline.context import Deps
 from proofline.graph import build_graph
 from proofline.render import approve_draft_preview, post_text, sources_comment
+from proofline.research.named import MAX_TEXT_CHARS, SourcesUnreadableError, check_links
 from proofline.state import initial_state
 
 log = logging.getLogger("proofline.agent")
@@ -166,6 +167,13 @@ class ContentAgent:
                 audience = _text_input(task, "audience")
                 previous_preview = _optional_text_input(task, "previous_preview")
                 post = _post_settings(task, channels)
+                links = check_links(task.inputs.get("sources"))
+                source_text = _optional_text_input(task, "source_text")
+                if source_text is not None and len(source_text) > MAX_TEXT_CHARS:
+                    raise ValueError("task input 'source_text' is too long")
+                only = task.inputs.get("sources_only", False)
+                if not isinstance(only, bool):
+                    raise ValueError("task input 'sources_only' must be true or false")
             except ValueError as exc:
                 return {"result": _failed(task, str(exc))}
 
@@ -179,6 +187,9 @@ class ContentAgent:
                 settings.run_config(),
                 feedback=task.feedback,
                 previous_preview=previous_preview,
+                sources=links,
+                source_text=source_text,
+                sources_only=only,
             )
             # No `configurable` and no `callbacks`: the thread id and the masked tracer
             # come from the supervisor's run.
@@ -187,7 +198,10 @@ class ContentAgent:
                 recursion_limit=settings.recursion_limit,
                 metadata={"task_id": task.id},
             )
-            out = await pipeline.ainvoke(inputs, cfg, context=deps)
+            try:
+                out = await pipeline.ainvoke(inputs, cfg, context=deps)
+            except SourcesUnreadableError as exc:
+                return {"result": _failed(task, str(exc))}
 
             final = out["final_script"]
             if post is None:
