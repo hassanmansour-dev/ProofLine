@@ -11,6 +11,9 @@ from measured_ops.prices import load_model_prices
 def test_demo_table_covers_the_current_models() -> None:
     prices = load_model_prices()
     assert set(prices) == {
+        "claude-opus-5-6",
+        "claude-sonnet-5-6",
+        "claude-fable-5-2",
         "claude-opus-5-5",
         "claude-sonnet-5-5",
         "claude-haiku-5-5",
@@ -18,9 +21,12 @@ def test_demo_table_covers_the_current_models() -> None:
     }
 
 
-# platform.claude.com/docs/en/about-claude/pricing, checked 2026-11-14: (input, output,
+# platform.claude.com/docs/en/about-claude/pricing, checked 2026-12-22: (input, output,
 # cache read, 5m write, 1h write) per MTok; Haiku 5.5 for prompts up to 100,000 tokens.
 PUBLISHED = {
+    "claude-opus-5-6": (4.00, 20.00, 0.20, 5.00, 8.00),
+    "claude-sonnet-5-6": (2.00, 10.00, 0.10, 2.50, 4.00),
+    "claude-fable-5-2": (8.00, 40.00, 0.20, 10.00, 16.00),
     "claude-opus-5-5": (4.00, 20.00, 0.20, 5.00, 8.00),
     "claude-sonnet-5-5": (2.00, 10.00, 0.10, 2.50, 4.00),
     "claude-haiku-5-5": (0.10, 0.50, 0.01, 0.125, 0.20),

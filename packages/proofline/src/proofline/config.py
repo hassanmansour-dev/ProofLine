@@ -39,8 +39,8 @@ class Settings(BaseSettings):
     llm_provider: str = "anthropic"  # see llm.PROVIDERS
     planner_model: str = "claude-haiku-5-5"
     researcher_model: str = "claude-haiku-5-5"
-    writer_model: str = "claude-sonnet-5-5"
-    critic_model: str = "claude-sonnet-5-5"
+    writer_model: str = "claude-sonnet-5-6"
+    critic_model: str = "claude-fable-5-2"
 
     def run_config(self) -> RunConfig:
         return RunConfig(
@@ -55,8 +55,9 @@ class Settings(BaseSettings):
                 # No temperature: current Claude models reject it (ADR-0015).
                 "planner": ModelSpec(model=self.planner_model, max_tokens=2048),
                 "researcher": ModelSpec(model=self.researcher_model, max_tokens=4096),
-                "writer": ModelSpec(model=self.writer_model, max_tokens=8192),
-                "critic": ModelSpec(model=self.critic_model, max_tokens=4096),
+                # Sonnet 5.6 and Fable 5.2 always think, and thinking counts toward the limit.
+                "writer": ModelSpec(model=self.writer_model, max_tokens=16_000),
+                "critic": ModelSpec(model=self.critic_model, max_tokens=16_000),
             },
         )
 
