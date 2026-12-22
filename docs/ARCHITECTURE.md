@@ -292,7 +292,8 @@ propose actions; they never execute anything that leaves the system.
 bundled at `measured_ops/config/approval_policy.demo.toml` (rows from GROW-69, plus
 `bulk_export_personal_data` and `act_outside_own_systems` as `"never"`, and
 `approve_draft` as `"approval"` since C8; since C5 `schedule_calendar_block` as
-`"approval"` (C3) in place of `schedule_internal_block`, and `triage_ticket` stays `"auto"`);
+`"approval"` (C3) in place of `schedule_internal_block`, and `triage_ticket` stays `"auto"`;
+since C6 `assign_task` as `"auto"` and `approve_plan` as `"approval"`);
 `load_policy(path)` reads the private one. `decide(action)`:
 
 1. row is `"never"` → **never**: blocked, logged at WARNING (id, type, task; never the
@@ -446,6 +447,29 @@ number fails closed (END, logged).
 - e2e (`tests/test_tools_e2e.py`): an agent reads the demo tracker over stdio MCP,
   proposes a move, the run pauses in another process, approval applies it (and a
   rejection doesn't; "auto" applies without pausing), on SQLite and Postgres.
+
+**Orchestrator** (`planning/`, C6, ADR-0026). Plain Python, no model.
+- `config.py`: `PlanConfig` from TOML (`load_plan_config(path)`; the bundled
+  `config/plan.demo.toml` when no path; `MEASURED_OPS_PLAN_CONFIG`): time zone, weekly blocks
+  (`work` or `review`), block length, weekly limit, JQL (one that names a due date is
+  refused), blocked statuses and labels, and label → agent routes. `assignable` = the routes'
+  agents.
+- `planner.py` (pure): `plan_week(config, IsoWeek, issues, events=, last_week=, now=)` →
+  `WeekPlan`: placements, assignments, later (with a reason), blocked. Free time is the work
+  blocks minus events, computed in UTC. Blocks an earlier plan put on the calendar are
+  recognised by title (`KEY title [2026-W49]`): ahead → kept, passed → the ticket slipped.
+- `draft.py`: the Sunday review draft. `text.py`: bounds and escapes ticket titles.
+- `agent.py`: `OrchestratorAgent(config, jira, calendar, jobs=, clock=)`, name
+  `orchestrator`, optional `Task.inputs["week"]`; default: the week that tomorrow is in.
+  Proposes `approve_plan` (no spec, no executor), then blocks, then `assign_task`, at most 10
+  actions. A revision with feedback fails with the reason: nothing reads the feedback.
+- `build.py`: `build_orchestrator(tools_config, plan_config, jobs=)` and
+  `with_task_assignment(executors, queue, plan_config)`.
+- `assign_task` (`tools/specs.py`, `AssignParams`; `AssignTaskExecutor` over the `JobQueue`
+  port): keyed by agent, ticket and ISO week; only agents in `ToolScope.agents`, never the
+  orchestrator; `evaluate` refuses it from any other agent.
+- e2e (`tests/test_plan_e2e.py`): demo tracker and calendar over stdio MCP, SQLite and
+  Postgres.
 
 **Staging pieces** (C10, ADR-0023).
 - Kill switch (`killswitch.py`): a file (`MEASURED_OPS_KILL_SWITCH_PATH`, absolute;

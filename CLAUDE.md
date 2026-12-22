@@ -106,6 +106,8 @@ packages/measured_ops/      Measured Ops (ADR-0014): supervisor side, NEVER impo
     posted.py       posted marks for approved drafts: action id + time only (C8, ADR-0020)
     checkpoint.py   open_checkpointer(url): memory | sqlite | postgres, OpsState serde allowlist
     echo.py         EchoAgent: stub agent for the e2e test (injected, never imported by the supervisor)
+    planning/       orchestrator (C6, ADR-0026): PlanConfig, pure plan_week(), review draft,
+                    OrchestratorAgent, build_orchestrator(); demo config/plan.demo.toml
     inbox/          approval inbox (C4, ADR-0017): service.py (list/decide, background
                     revisions C8), web.py (FastAPI, passphrase sign-in), server.py (serve(agents)),
                     __main__.py (hash | seed | serve); `inbox` extra
