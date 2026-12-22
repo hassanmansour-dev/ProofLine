@@ -130,6 +130,8 @@ class VideoAsk:
     script_seen: str | None
     feedback: str | None
     note: str | None
+    sources: str | None = None  # what to work from, one a line
+    sources_only: bool = False  # nothing else may be used
 
 
 @dataclass(frozen=True)
@@ -508,10 +510,15 @@ class PgOpsStore:
         try:
             rows = await self._all(
                 "select id::text, topic, caption, title, channels, post_at, state, jira_key,"
-                " script_caption, script_seen, feedback, note from ops.video_asks"
+                " script_caption, script_seen, feedback, note, sources, sources_only"
+                " from ops.video_asks"
                 " where state not in ('script', 'made', 'stopped') order by created_at"
             )
-        except (psycopg.errors.UndefinedTable, psycopg.errors.InsufficientPrivilege):
+        except (
+            psycopg.errors.UndefinedTable,
+            psycopg.errors.UndefinedColumn,
+            psycopg.errors.InsufficientPrivilege,
+        ):
             return []
         return [VideoAsk(r[0], r[1], r[2], r[3], tuple(r[4]), *r[5:]) for r in rows]
 

@@ -29,3 +29,5 @@ his yes like any other post.
 - Whoever can comment on the ticket can propose a script. It still needs his yes, and the
   caption he approves is checked again by the posting rules before it can go out.
 - A caption's line breaks are Jira's: a new paragraph there is a blank line in the post.
+- He may name sources and a rule, "these first" or "only these". They go into the ticket as
+  lines; the worker reads none of them, and a source line can never pass for the caption.

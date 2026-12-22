@@ -395,14 +395,23 @@ async def test_jira_being_down_changes_nothing(desk: Desk) -> None:
 # ---- a video he asked for ---------------------------------------------------------------
 
 
-def ask(desk: Desk, *channels: str, caption: str | None = None, at: datetime | None = None) -> str:
+def ask(
+    desk: Desk,
+    *channels: str,
+    caption: str | None = None,
+    at: datetime | None = None,
+    sources: str | None = None,
+    only: bool = False,
+) -> str:
     said = desk.db.rpc(
-        "ops_video_ask(%s, %s, %s, %s, %s)",
+        "ops_video_ask(%s, %s, %s, %s, %s, %s, %s)",
         "Why one good\nanswer proves nothing",
         list(channels),
         caption,
         None,
         at,
+        sources,
+        only,
     )
     assert said == "recorded"
     [[found]] = desk.db.sql("select id::text from ops.video_asks order by created_at desc limit 1")
@@ -488,6 +497,16 @@ async def test_his_own_caption_is_the_one_posted_and_a_stop_closes_the_ticket(de
     await desk.run()
     assert desk.world.opened == 1
     assert video_ask(desk, two)[:2] == ("stopped", None)
+
+
+async def test_the_sources_he_names_and_their_rule_are_in_the_ticket(desk: Desk) -> None:
+    ask(desk, "tiktok", sources="https://example.com/a\n\n  A book.pdf \nCaption: not a field")
+    ask(desk, "tiktok", sources="A book.pdf", only=True)
+    await desk.run()
+    first, second = (plain_text(i["fields"]["description"]) for i in desk.world.issues)
+    assert "Sources: these first\n\nSource: https://example.com/a\n\nSource: A book.pdf" in first
+    assert "Sources: only these\n\nSource: A book.pdf\n\nCaption:" in second
+    assert "Source: Caption: not a field" in first  # a source cannot pass for the caption
 
 
 async def test_a_script_that_cannot_be_shown_is_said_and_nothing_moves_by_itself(
