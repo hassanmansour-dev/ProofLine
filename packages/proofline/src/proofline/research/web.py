@@ -102,6 +102,13 @@ class WebResearcher:
         self._concurrency = concurrency
 
     async def research(self, topic: str, outline: Outline, run_config: RunConfig) -> ResearchNotes:
+        return await self.research_with([], topic, outline, run_config)
+
+    async def research_with(
+        self, first: list[Source], topic: str, outline: Outline, run_config: RunConfig
+    ) -> ResearchNotes:
+        """`first`: sources someone named, already numbered S1..Sk. They stay first, and the
+        search only fills the places left."""
         started = time.perf_counter()
         cfg = run_config
         results = await _search_all(
@@ -110,17 +117,22 @@ class WebResearcher:
             max_results=cfg.results_per_query,
             concurrency=self._concurrency,
         )
-        ranked = _rank(results)[: cfg.max_sources]
+        named = {normalize_url(s.url) for s in first}
+        fresh = [r for r in _rank(results) if normalize_url(r.url) not in named]
+        ranked = fresh[: max(cfg.max_sources - len(first), 0)]
         # Ids are assigned here, in code, never by the model (ADR-0007).
         sources = [
-            Source(
-                id=f"S{i}",
-                url=r.url,
-                title=r.title,
-                content=r.content[: cfg.max_source_chars],
-                score=r.score,
-            )
-            for i, r in enumerate(ranked, 1)
+            *first,
+            *(
+                Source(
+                    id=f"S{i}",
+                    url=r.url,
+                    title=r.title,
+                    content=r.content[: cfg.max_source_chars],
+                    score=r.score,
+                )
+                for i, r in enumerate(ranked, len(first) + 1)
+            ),
         ]
         if not sources:
             log.warning("research: no usable sources for %d queries", len(outline.search_queries))

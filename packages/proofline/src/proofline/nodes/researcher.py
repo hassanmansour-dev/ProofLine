@@ -1,7 +1,7 @@
 """researcher — outline → ResearchNotes, through the Researcher port (ADR-0012).
 
 Contract (docs/ARCHITECTURE.md §4):
-    reads:   topic, outline, run_config
+    reads:   topic, outline, run_config, sources?, source_text?, sources_only?
     writes:  research_notes
     deps:    runtime.context.researcher (StubResearcher by default; WebResearcher with
              PROOFLINE_RESEARCHER=web; a web-search agent in GROW-9)
@@ -19,6 +19,7 @@ from langgraph.runtime import Runtime
 from langgraph.types import RetryPolicy
 
 from proofline.context import Deps
+from proofline.research.named import research_named
 from proofline.research.web import normalize_url
 from proofline.schemas import Finding
 from proofline.search import SearchUnavailableError
@@ -54,9 +55,21 @@ def _known_findings(findings: list[Finding], known_ids: set[str]) -> list[Findin
 
 async def researcher(state: ScriptState, runtime: Runtime[Deps]) -> dict[str, Any]:
     started = time.perf_counter()
-    notes = await runtime.context.researcher.research(
-        state["topic"], state["outline"], state["run_config"]
-    )
+    links, text = state.get("sources") or [], state.get("source_text")
+    if links or text:
+        notes = await research_named(
+            runtime.context,
+            links,
+            text,
+            bool(state.get("sources_only")),
+            state["topic"],
+            state["outline"],
+            state["run_config"],
+        )
+    else:
+        notes = await runtime.context.researcher.research(
+            state["topic"], state["outline"], state["run_config"]
+        )
     findings = _known_findings(notes.findings, notes.source_ids)
     if findings != notes.findings:
         notes = notes.model_copy(update={"findings": findings})
