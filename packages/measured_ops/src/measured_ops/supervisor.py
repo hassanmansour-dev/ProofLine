@@ -80,7 +80,7 @@ from measured_ops.policy import ApprovalPolicy
 from measured_ops.prices import load_model_prices
 from measured_ops.tools.errors import ScopeError, ToolConfigError, ToolUnavailableError
 from measured_ops.tools.executors import Executors, execute_action
-from measured_ops.tools.specs import SPECS
+from measured_ops.tools.specs import ASSIGN_TASK, ORCHESTRATOR, SPECS
 from measured_ops.usage import collect_usage
 
 log = logging.getLogger("measured_ops.supervisor")
@@ -373,6 +373,12 @@ def build_supervisor(
                 f"agent {state['task'].agent!r} reused action ids {reused} from an earlier round"
             )
         for action in state["results"][-1].actions:
+            if action.type == ASSIGN_TASK.type and state["task"].agent != ORCHESTRATOR:
+                # agents that queue work for each other would loop without a human (ADR-0026)
+                raise AgentContractError(
+                    f"agent {state['task'].agent!r} proposed {ASSIGN_TASK.type}: only the "
+                    "orchestrator may assign tasks"
+                )
             check_executable(action)
         scored: list[PendingAction] = []
         for action in state["results"][-1].actions:

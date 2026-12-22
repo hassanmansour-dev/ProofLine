@@ -61,6 +61,7 @@ def _no_developer_runtime_config(monkeypatch: pytest.MonkeyPatch) -> None:
         "MEASURED_OPS_LOGS_URL",
         "MEASURED_OPS_BUDGET_PATH",
         "MEASURED_OPS_TOOLS_CONFIG",
+        "MEASURED_OPS_PLAN_CONFIG",
         "MEASURED_OPS_DB_URL",
         "MEASURED_OPS_APPROVAL_SURFACE",
     ):

@@ -11,8 +11,10 @@ import sys
 import time
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pytest
 from ops_db import OpsDb, ops_database
@@ -21,7 +23,13 @@ from worker_fakes import FileJira, approval_policy, triage_executors, worker_set
 
 from conftest import PG_ENV
 from measured_ops import PendingAction
-from measured_ops.admin_worker import WorkerConfigError, WorkerSettings, serve
+from measured_ops.admin_worker import (
+    Wiring,
+    WorkerConfigError,
+    WorkerSettings,
+    queue_weekly_plan,
+    serve,
+)
 from measured_ops.bridge import MAX_TRIES, Bridge
 from measured_ops.checkpoint import open_checkpointer
 from measured_ops.echo import EchoAgent
@@ -278,6 +286,17 @@ async def test_queueing_the_same_key_twice_makes_one_job(db: OpsDb) -> None:
     assert db.sql("select count(*), max(source) from ops.jobs") == [(1, "orchestrator")]
 
 
+async def test_the_weekly_plan_is_queued_once_and_only_on_a_sunday(db: OpsDb) -> None:
+    tz = ZoneInfo("America/Toronto")
+    sunday = datetime(2027, 1, 3, 7, tzinfo=tz)
+    async with open_store(db.worker_url) as store:
+        await store.register([AgentRow("orchestrator", "Orchestrator", "agent")])
+        assert await queue_weekly_plan(store, sunday + timedelta(days=1), tz) is None
+        first = await queue_weekly_plan(store, sunday, tz)
+        assert first == await queue_weekly_plan(store, sunday + timedelta(hours=14), tz)
+    assert db.sql("select inputs, source from ops.jobs") == [({"week": "2027-W01"}, "schedule")]
+
+
 # ---- the worker process ----------------------------------------------------------------
 
 
@@ -352,7 +371,9 @@ async def test_an_unreachable_database_runs_nothing_and_says_so(
     stop = asyncio.Event()
     agent = TriageStubAgent(FakeJira())
     settings = worker_settings("postgresql://ops_worker:hunter2@127.0.0.1:1/ops")
-    run = asyncio.create_task(serve(settings, [agent], rows=ROWS, retry_s=0.05, stop=stop))
+    run = asyncio.create_task(
+        serve(settings, lambda _: Wiring([agent]), rows=ROWS, retry_s=0.05, stop=stop)
+    )
     await asyncio.sleep(0.5)
     stop.set()
     assert await asyncio.wait_for(run, 20) == 0

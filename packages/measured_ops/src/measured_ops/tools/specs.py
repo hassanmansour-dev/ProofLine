@@ -11,6 +11,10 @@ Two types in C5, both from docs/PLAN.md:
   remove labels, set its priority. Only issues of the configured projects.
 - `schedule_calendar_block` (policy: approval, per C3): put one block on a configured
   calendar. Personal calendars only: the config holds aliases for them, never work ones.
+
+From C6 (ADR-0026):
+- `assign_task` (policy: auto): queue one task for one configured agent. Internal work
+  only: whatever that agent proposes still goes through the policy on its own.
 """
 
 from __future__ import annotations
@@ -25,7 +29,7 @@ from dataclasses import dataclass
 from datetime import UTC, timedelta
 from typing import Any, Self
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, JsonValue, model_validator
 
 from measured_ops.agent import AgentContractError
 from measured_ops.contracts import NAME_PATTERN, PendingAction, RiskLevel
@@ -37,14 +41,22 @@ ONE_LINE = r"^[^\r\n]+$"
 MAX_BLOCK = timedelta(hours=12)
 
 APPROVE_DRAFT = "approve_draft"  # never executed (ADR-0019): no spec, no executor, ever
+APPROVE_PLAN = "approve_plan"  # the weekly plan draft: a human reads it, nothing runs (ADR-0026)
+
+ORCHESTRATOR = "orchestrator"  # the only agent that may assign tasks, and never to itself
+WEEK_PATTERN = r"^\d{4}-W(0[1-9]|[1-4]\d|5[0-3])$"
+MAX_INPUTS_JSON = 6000
+RESERVED_INPUTS = frozenset({"revision", "previous_preview"})  # the supervisor writes these
 
 
 @dataclass(frozen=True)
 class ToolScope:
-    """What the executors may touch: Jira project keys and calendar aliases (from config)."""
+    """What the executors may touch: Jira project keys, calendar aliases and
+    assignable agents (from config)."""
 
     jira_projects: frozenset[str] = frozenset()
     calendars: frozenset[str] = frozenset()
+    agents: frozenset[str] = frozenset()  # who `assign_task` may queue work for (ADR-0026)
 
 
 class _Params(BaseModel):
@@ -95,6 +107,24 @@ class BlockParams(_Params):
             raise ValueError("a block ends after it starts")
         if self.end - self.start > MAX_BLOCK:
             raise ValueError(f"a block is at most {MAX_BLOCK.seconds // 3600} hours")
+        return self
+
+
+class AssignParams(_Params):
+    """One task for one agent. `goal` and `inputs` are exactly what its `Task` gets."""
+
+    agent: str = Field(pattern=NAME_PATTERN)
+    goal: str = Field(min_length=1, max_length=500, pattern=ONE_LINE)
+    inputs: dict[str, JsonValue] = Field(default_factory=dict)
+    issue: str | None = Field(default=None, pattern=ISSUE_KEY_RE.pattern)
+    week: str | None = Field(default=None, pattern=WEEK_PATTERN, description="e.g. 2026-W48")
+
+    @model_validator(mode="after")
+    def _plain_inputs(self) -> Self:
+        if len(json.dumps(self.inputs)) > MAX_INPUTS_JSON:
+            raise ValueError(f"inputs are at most {MAX_INPUTS_JSON} characters of JSON")
+        if RESERVED_INPUTS & set(self.inputs):
+            raise ValueError(f"the supervisor sets {sorted(RESERVED_INPUTS)}, not a proposal")
         return self
 
 
@@ -236,10 +266,50 @@ class CalendarBlockSpec(ActionSpec[BlockParams]):
             raise ScopeError(f"calendar {params.calendar!r} is not in the config")
 
 
+class AssignTaskSpec(ActionSpec[AssignParams]):
+    type = "assign_task"
+    params_model = AssignParams
+
+    def target(self, params: AssignParams) -> str:
+        return f"agent:{params.agent}"
+
+    def preview(self, params: AssignParams) -> str:
+        lines = [f"Assign a task: {params.agent}"]
+        if params.issue:
+            lines.append(f"- Ticket: {params.issue}")
+        if params.week:
+            lines.append(f"- Week: {params.week}")
+        # Ticket text is untrusted. As JSON in a code block it can't add lines or Markdown,
+        # and it stays as written, so the eval node's injection check still sees it.
+        gets = {"goal": params.goal, "inputs": params.inputs}
+        body = json.dumps(gets, indent=2, ensure_ascii=False)
+        return "\n".join([*lines, "", "What the agent gets:", "```json", body, "```"])
+
+    def identity(self, params: AssignParams) -> dict[str, Any]:
+        # A ticket goes to an agent once a week, even if its title changed since.
+        if params.issue and params.week:
+            return {"agent": params.agent, "issue": params.issue, "week": params.week}
+        return params.model_dump(mode="json")
+
+    def check_scope(self, params: AssignParams, scope: ToolScope) -> None:
+        if params.agent == ORCHESTRATOR:
+            raise ScopeError("the orchestrator can't be assigned tasks")
+        if params.agent not in scope.agents:
+            raise ScopeError(f"agent {params.agent!r} is not assignable in the config")
+        if params.issue and params.issue.split("-", 1)[0] not in scope.jira_projects:
+            raise ScopeError(f"{params.issue} is not in a configured Jira project")
+
+
 TRIAGE = TriageSpec()
 CALENDAR_BLOCK = CalendarBlockSpec()
+ASSIGN_TASK = AssignTaskSpec()
 
 # Every executable type. A type here never runs without a configured executor (the
 # supervisor fails loudly); a type not here is never executed ("manual" outcome).
-SPECS: dict[str, ActionSpec[Any]] = {TRIAGE.type: TRIAGE, CALENDAR_BLOCK.type: CALENDAR_BLOCK}
+SPECS: dict[str, ActionSpec[Any]] = {
+    TRIAGE.type: TRIAGE,
+    CALENDAR_BLOCK.type: CALENDAR_BLOCK,
+    ASSIGN_TASK.type: ASSIGN_TASK,
+}
 assert APPROVE_DRAFT not in SPECS  # ADR-0019
+assert APPROVE_PLAN not in SPECS  # ADR-0026

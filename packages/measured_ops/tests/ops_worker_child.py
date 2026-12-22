@@ -15,7 +15,7 @@ from pathlib import Path
 from tool_fakes import TriageStubAgent
 from worker_fakes import FileJira, triage_executors, worker_settings
 
-from measured_ops.admin_worker import serve
+from measured_ops.admin_worker import Wiring, serve
 from measured_ops.judge_log import NullJudgeLog
 from measured_ops.ops_store import AgentRow
 
@@ -27,9 +27,8 @@ if __name__ == "__main__":
         asyncio.run(
             serve(
                 worker_settings(url),
-                [TriageStubAgent(jira)],
+                lambda _: Wiring([TriageStubAgent(jira)], triage_executors(jira)),
                 rows=[AgentRow("ops", "Ops stub", "agent")],
-                executors_for=lambda _: triage_executors(jira),
                 judge_log=NullJudgeLog(),
                 poll_s=0.1,
                 retry_s=0.2,

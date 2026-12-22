@@ -1,0 +1,54 @@
+# Demo plan config (public, C6, ADR-0026): when work may be planned, and which tickets an
+# agent can take. The real one lives in measured-ops-private, named by
+# MEASURED_OPS_PLAN_CONFIG and loaded with load_plan_config(path).
+#
+# The planner only ever places work inside the blocks below, so any time that isn't listed
+# (work hours, family time) is never scheduled. There are no dates here on purpose: tickets
+# are planned in the order the query returns them, never by due date.
+
+version = 1
+time_zone = "America/Toronto"
+calendar = "personal"  # an alias from the tools config; leave out to plan without a calendar
+block_minutes = 90     # one ticket gets one block of this length
+max_tasks_per_week = 6 # blocks and agent tasks together; the rest moves to a later week
+
+# Open tickets, most important first. The tools config limits the projects.
+jql = 'status = "To Do" ORDER BY Rank ASC'
+
+# A ticket with one of these waits, and takes no time this week.
+blocked_statuses = ["Blocked"]
+blocked_labels = ["blocked"]
+
+[[blocks]]
+day = "tuesday"
+start = "19:00"
+end = "20:30"
+label = "Build evening"
+
+[[blocks]]
+day = "thursday"
+start = "19:00"
+end = "20:30"
+label = "Build evening"
+
+[[blocks]]
+day = "saturday"
+start = "09:00"
+end = "12:00"
+label = "Deep work"
+
+[[blocks]]
+day = "sunday"
+start = "18:00"
+end = "19:00"
+label = "Weekly review"
+kind = "review"  # shown in the plan, never filled with a ticket
+
+# A ticket with this label goes to this agent instead of taking one of your blocks. The
+# ticket's title is passed as the input named by `title_input`; `inputs` are constants.
+[[agents]]
+label = "agent-content"
+agent = "content"
+goal = "Draft a short post on this ticket's topic."
+title_input = "topic"
+inputs = { audience = "developers new to AI" }

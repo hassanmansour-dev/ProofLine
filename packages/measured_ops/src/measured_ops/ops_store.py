@@ -400,6 +400,8 @@ class PgOpsStore:
         goal: str,
         inputs: Mapping[str, Any],
         jira_key: str | None = None,
+        *,
+        source: Literal["orchestrator", "schedule"] = "orchestrator",
     ) -> str:
         """Queue one job. The id comes from `key`, so queueing it again adds nothing."""
         from psycopg.types.json import Jsonb
@@ -407,8 +409,8 @@ class PgOpsStore:
         job_id = uuid5(JOB_NAMESPACE, key)
         await self._run(
             "insert into ops.jobs (id, agent_id, goal, inputs, source, jira_key)"
-            " values (%s, %s, %s, %s, 'orchestrator', %s) on conflict (id) do nothing",
-            (job_id, agent, goal, Jsonb(dict(inputs)), jira_key),
+            " values (%s, %s, %s, %s, %s, %s) on conflict (id) do nothing",
+            (job_id, agent, goal, Jsonb(dict(inputs)), source, jira_key),
         )
         return job_id.hex
 

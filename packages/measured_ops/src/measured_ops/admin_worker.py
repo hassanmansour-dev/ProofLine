@@ -44,6 +44,7 @@ from measured_ops.ops_store import (
     AgentRow,
     LockLost,
     OpsStore,
+    PgOpsStore,
     WorkerLock,
     db_url_from_env,
     open_store,
@@ -54,6 +55,7 @@ from measured_ops.supervisor import build_supervisor
 from measured_ops.surface import ENV as SURFACE_ENV
 from measured_ops.surface import approval_surface
 from measured_ops.tools.executors import Executors
+from measured_ops.tools.specs import ORCHESTRATOR
 from measured_ops.worker import DEFAULT_TIMES, DEFAULT_TZ, next_run, parse_times
 
 log = logging.getLogger("measured_ops.admin_worker")
@@ -100,16 +102,25 @@ class WorkerSettings:
             raise WorkerConfigError(str(exc)) from exc
 
 
-ExecutorsFor = Callable[[OpsStore], Executors | None]
+@dataclass(frozen=True)
+class Wiring:
+    """What runs here: the agents, the executors for approved actions and the checks shown
+    beside each one."""
+
+    agents: Sequence[Agent]
+    executors: Executors | None = None
+    checks: ActionChecks = no_checks
+
+
+# Built once per database session, from the open store: the orchestrator queues jobs in it.
+Wire = Callable[[PgOpsStore], Wiring]
 
 
 async def serve(
     settings: WorkerSettings,
-    agents: Sequence[Agent],
+    wire: Wire,
     *,
     rows: Sequence[AgentRow],
-    executors_for: ExecutorsFor = lambda _: None,
-    checks: ActionChecks = no_checks,
     eval_context: Mapping[str, object] | None = None,
     judge_log: JudgeLog | None = None,
     poll_s: float = POLL_S,
@@ -119,17 +130,14 @@ async def serve(
     """Run until `stop` (SIGTERM, SIGINT). 0 when asked to stop, 1 when the lock was lost:
     the host restarts it, and it waits for the lock again.
 
-    `executors_for` gets the open store, because the orchestrator's executor queues jobs
-    in it. A database error anywhere drops everything and starts again after `retry_s`."""
+    A database error anywhere drops everything and starts again after `retry_s`."""
     stop = stop or _stop_on_signals()
     while not stop.is_set():
         try:
             await _session(
                 settings,
-                agents,
+                wire,
                 rows=rows,
-                executors_for=executors_for,
-                checks=checks,
                 eval_context=eval_context,
                 judge_log=judge_log,
                 poll_s=poll_s,
@@ -155,11 +163,9 @@ async def serve(
 
 async def _session(
     settings: WorkerSettings,
-    agents: Sequence[Agent],
+    wire: Wire,
     *,
     rows: Sequence[AgentRow],
-    executors_for: ExecutorsFor,
-    checks: ActionChecks,
     eval_context: Mapping[str, object] | None,
     judge_log: JudgeLog | None,
     poll_s: float,
@@ -176,11 +182,12 @@ async def _session(
                 return
         async with open_store(url) as store, open_checkpointer(url) as saver:
             await store.register(rows)
+            wiring = wire(store)
             graph = build_supervisor(
-                agents,
+                wiring.agents,
                 settings.policy,
                 eval_context=eval_context,
-                executors=executors_for(store),
+                executors=wiring.executors,
                 budget=settings.budget,
                 prices=settings.prices,
                 kill_switch=switch,
@@ -193,10 +200,15 @@ async def _session(
                 posted=AdminPostedLog(url),
                 kill_switch=switch,
             )
-            bridge = Bridge(inbox, store, kill_switch=switch, prices=settings.prices, checks=checks)
-            log.info("worker: ready, %d agent(s)", len(agents))
+            bridge = Bridge(
+                inbox, store, kill_switch=switch, prices=settings.prices, checks=wiring.checks
+            )
+            log.info("worker: ready, %d agent(s)", len(wiring.agents))
+            plans = any(a.name == ORCHESTRATOR for a in wiring.agents)
             try:
-                await _loop(settings, bridge, store, switch, lock, poll_s=poll_s, stop=stop)
+                await _loop(
+                    settings, bridge, store, switch, lock, plans=plans, poll_s=poll_s, stop=stop
+                )
             finally:
                 await bridge.aclose()
     finally:
@@ -207,10 +219,11 @@ async def _session(
 async def _loop(
     settings: WorkerSettings,
     bridge: Bridge,
-    store: OpsStore,
+    store: PgOpsStore,
     switch: KillSwitch,
     lock: WorkerLock,
     *,
+    plans: bool,
     poll_s: float,
     stop: asyncio.Event,
 ) -> None:
@@ -220,11 +233,30 @@ async def _loop(
         await bridge.tick()
         await store.heartbeat(version("measured-ops"), "working" if bridge.busy else "idle")
         if datetime.now(UTC) >= due:
+            if plans:
+                await _scheduled("weekly plan", queue_weekly_plan(store, due, settings.tz))
             due = next_run(datetime.now(UTC), settings.times, settings.tz)
             await _scheduled("digest", _digest(settings, bridge.inbox, store, switch))
             await _scheduled("retention", store.purge())
         if await _wait(stop, poll_s):
             return
+
+
+async def queue_weekly_plan(store: PgOpsStore, now: datetime, tz: ZoneInfo) -> str | None:
+    """On a Sunday, one job that plans the week starting tomorrow. Keyed by that week, so the
+    evening run and a restart add nothing."""
+    tomorrow = (now.astimezone(tz) + timedelta(days=1)).date()
+    if tomorrow.isoweekday() != 1:
+        return None
+    year, week, _ = tomorrow.isocalendar()
+    name = f"{year}-W{week:02d}"
+    return await store.enqueue(
+        f"weekly-plan/{name}",
+        ORCHESTRATOR,
+        "Plan the week.",
+        {"week": name},
+        source="schedule",
+    )
 
 
 async def _digest(
