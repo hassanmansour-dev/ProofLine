@@ -7,7 +7,8 @@
 4. Look before writing: a post with this text on this channel is "already_applied".
 5. An open attempt that step 4 couldn't find may still be out there: `PublishUncertainError`,
    and nothing is sent until a human has looked (`python -m measured_ops.posting forget`).
-6. Record the attempt, then publish. Only an error that promises nothing went out removes
+6. A post with a video: its link must serve that exact file now, else nothing is sent.
+7. Record the attempt, then publish. Only an error that promises nothing went out removes
    the record; after any other the next try starts at step 4.
 """
 
@@ -29,6 +30,7 @@ from measured_ops.posting.errors import (
 )
 from measured_ops.posting.facts import PostingFacts
 from measured_ops.posting.links import HttpLinkChecker, LinkChecker
+from measured_ops.posting.media import NoVideoLinks, VideoLinks, video_links_from_env
 from measured_ops.posting.publishers import ManualPublisher, PublishedRef, Publisher
 from measured_ops.tools.errors import ScopeError, ToolConfigError
 from measured_ops.tools.executors import Execution
@@ -46,11 +48,13 @@ class PublishExecutor:
         links: LinkChecker,
         publishers: Mapping[str, Publisher],
         attempts: PublishAttempts,
+        videos: VideoLinks | None = None,
     ) -> None:
         self.facts = facts
         self.links = links
         self.publishers = dict(publishers)
         self.attempts = attempts
+        self.videos: VideoLinks = videos or NoVideoLinks()
 
     async def run(self, params: Any) -> Execution:
         p: PublishParams = params
@@ -77,6 +81,8 @@ class PublishExecutor:
         if found is not None:
             await self._finish(key, found)
             return _already(p.channel, found)
+        # Before the attempt is recorded: a video that can't be fetched has sent nothing.
+        video_url = await self.videos.link(p.video) if p.video and prior is None else None
         if prior is not None or not await asyncio.to_thread(self.attempts.start, key):
             raise PublishUncertainError(
                 f"an earlier try on {p.channel} may have gone out and it can't be found there. "
@@ -84,7 +90,7 @@ class PublishExecutor:
                 f"`python -m measured_ops.posting forget {key}`, then retry"
             )
         try:
-            ref = await publisher.publish(key, p.channel, p.text, p.first_comment)
+            ref = await publisher.publish(key, p.channel, p.text, p.first_comment, video_url)
         except (PublishRejectedError, PublishNotSentError):
             await asyncio.to_thread(self.attempts.clear, key)
             raise
@@ -117,6 +123,7 @@ def build_publish_executor(
     links: LinkChecker | None = None,
     attempts: PublishAttempts | None = None,
     publishers: Mapping[str, Publisher] | None = None,
+    videos: VideoLinks | None = None,
 ) -> PublishExecutor:
     """The executor for a posting config. Buffer is set up, and its environment variables are
     read, only if a channel uses it. The keyword arguments replace parts in tests."""
@@ -125,5 +132,9 @@ def build_publish_executor(
         if "buffer" in facts.connectors().values():
             publishers = {**publishers, "buffer": buffer_from_env(facts, env)}
     return PublishExecutor(
-        facts, links or HttpLinkChecker(), publishers, attempts or attempts_from_env(env)
+        facts,
+        links or HttpLinkChecker(),
+        publishers,
+        attempts or attempts_from_env(env),
+        videos or video_links_from_env(env),
     )

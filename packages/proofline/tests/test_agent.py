@@ -59,6 +59,11 @@ def _task(**inputs: Any) -> Task:
     )
 
 
+VIDEO = {
+    "path": "00000000-0000-4000-8000-000000000001.mp4",
+    "name": "episode.mp4",
+    "size": 1000,
+}
 CFG: Any = {"configurable": {"thread_id": "c1"}, "recursion_limit": 40}
 
 
@@ -294,6 +299,10 @@ async def test_without_a_channel_nothing_changes(tmp_path: Path) -> None:
         ({"channel": 3}, "must be a string"),
         ({"channel": "linkedin_page", "language": "de"}, "not valid"),
         ({"channel": "linkedin_page", "kind": "episode"}, "episode number"),
+        ({"channel": "linkedin_page", "video": {"path": "x"}}, "not valid"),
+        ({"video": VIDEO}, "needs a channel"),
+        ({"text": "Mine."}, "needs a channel"),
+        ({"channel": "linkedin_page", "text": " "}, "can't be a post"),
     ],
 )
 async def test_bad_post_inputs_fail_before_any_model_call(
@@ -305,6 +314,34 @@ async def test_bad_post_inputs_fail_before_any_model_call(
     assert result.status == "failed"
     assert reason in (result.error or "")
     assert agent.deps.llm.calls == []  # type: ignore[attr-defined]
+
+
+async def test_his_own_words_go_out_as_written_and_no_model_runs(tmp_path: Path) -> None:
+    agent = _posting_agent(tmp_path)
+    text = "First line.\n\nSecond line, exactly as I wrote it."
+    inputs = {"channel": "linkedin_page", "text": text, "video": VIDEO}
+    task = Task(agent="content", goal="Post it.", inputs=inputs)
+    out = await _app(agent).ainvoke(initial_ops_state(task), CFG)
+    params = PUBLISH_POST.check(out["results"][0].actions[0])
+    assert (params.text, params.first_comment) == (text, None)
+    assert params.video is not None
+    assert params.video.name == "episode.mp4"
+    assert out["__interrupt__"]  # it still waits for his yes
+    assert agent.deps.llm.calls == []  # type: ignore[attr-defined]
+
+    asked = task.model_copy(update={"feedback": "shorter"})
+    again = await _app(agent).ainvoke(
+        initial_ops_state(asked), {"configurable": {"thread_id": "2"}}
+    )
+    assert "no agent rewrites it" in (again["results"][0].error or "")
+
+
+async def test_a_written_post_carries_its_video(tmp_path: Path) -> None:
+    out = await _app(_posting_agent(tmp_path)).ainvoke(
+        initial_ops_state(_task(channel="linkedin_page", video=VIDEO)), CFG
+    )
+    params = PUBLISH_POST.check(out["results"][0].actions[0])
+    assert params.video is not None
 
 
 async def test_a_french_post_is_asked_for_in_french(tmp_path: Path) -> None:

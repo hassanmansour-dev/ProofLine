@@ -287,6 +287,15 @@ def _unseen(text: str) -> bool:
     )
 
 
+class PostVideo(_Params):
+    """One uploaded video. `path` is its object in private storage, which nothing can
+    overwrite, so the file he watched is the file that goes out."""
+
+    path: str = Field(pattern=r"^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.mp4$")
+    name: str = Field(min_length=1, max_length=200, pattern=ONE_LINE)
+    size: int = Field(gt=0, description="Bytes.")
+
+
 class PublishParams(_Params):
     """One post on one configured channel, exactly as it goes out (ADR-0025)."""
 
@@ -297,6 +306,7 @@ class PublishParams(_Params):
     language: Literal["en", "fr"] = "en"
     kind: Literal["post", "episode", "book"] = "post"
     episode: int | None = Field(default=None, ge=1, le=10_000)
+    video: PostVideo | None = None
 
     @model_validator(mode="after")
     def _publishable(self) -> Self:
@@ -305,6 +315,10 @@ class PublishParams(_Params):
         if _unseen(self.text) or _unseen(self.first_comment or ""):
             raise ValueError("control, zero-width or text-direction characters can't be reviewed")
         return self
+
+
+def megabytes(size: int) -> str:
+    return f"{size / 1_000_000:.1f} MB"
 
 
 class PublishPostSpec(ActionSpec[PublishParams]):
@@ -327,6 +341,11 @@ class PublishPostSpec(ActionSpec[PublishParams]):
             f"- Kind: {kind}",
             f"- Length: {len(params.text)} characters",
             f"- First comment: {'yes, below' if params.first_comment else 'none'}",
+            *(
+                [f"- Video: {params.video.name} ({megabytes(params.video.size)})"]
+                if params.video
+                else []
+            ),
             "",
             "## Text",
             "",

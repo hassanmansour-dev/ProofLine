@@ -15,6 +15,11 @@ opened from the build environment, and nothing here has run against the real API
 - there is no idempotency key, and the docs say to look for the post before a retry;
 - error codes UNAUTHORIZED, FORBIDDEN, NOT_FOUND, UNEXPECTED, RATE_LIMIT_EXCEEDED.
 
+- a video is `assets: [{ video: { url } }]`, one per post. Buffer fetches the URL itself when it
+  publishes. Its blog says URLs are deprecated and stop on 2027-04-14, replaced by an upload
+  that returns an asset id; the upload call isn't documented where it could be read, so this
+  has to be changed before that date.
+
 The guides call `text`, `channelId` and `schedulingType` required and `assets` optional.
 
 Not confirmed: whether `needsApproval`, marked required in the reference but left out of
@@ -71,6 +76,7 @@ POSTS = f"""query Posts($input: PostsInput!, $after: String) {{
     pageInfo {{ hasNextPage endCursor }}
   }}
 }}"""
+ORGANIZATIONS = "query { account { organizations { id } } }"
 _ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 
 
@@ -167,7 +173,12 @@ class BufferPublisher:
         return None
 
     async def publish(
-        self, key: str, channel: str, text: str, first_comment: str | None
+        self,
+        key: str,
+        channel: str,
+        text: str,
+        first_comment: str | None,
+        video_url: str | None = None,
     ) -> PublishedRef:
         post: dict[str, Any] = {
             "text": text,
@@ -176,6 +187,9 @@ class BufferPublisher:
             "mode": "shareNow",
         }
         note = "Buffer has it and is sending it now."
+        if video_url:
+            post["assets"] = [{"video": {"url": video_url}}]
+            note = "Buffer has it and is preparing the video. Look at the channel in a few minutes."
         if first_comment and channel in self._first_comment_on:
             post["metadata"] = {"linkedin": {"firstComment": first_comment}}
             note += " Check that the first comment is there."
@@ -189,7 +203,9 @@ class BufferPublisher:
             raise ToolUnavailableError(
                 f"buffer: no answer ({type(exc).__name__}), the post may have gone out"
             ) from None
-        return PublishedRef(self._published(response, (text, first_comment or "")), note=note)
+        return PublishedRef(
+            self._published(response, (text, first_comment or "", video_url or "")), note=note
+        )
 
     def _published(self, response: httpx.Response, private: tuple[str, ...]) -> str:
         """The new post's id, or an error that says whether anything can have gone out."""
@@ -247,6 +263,43 @@ class BufferPublisher:
         return PostMetrics(metrics, post.get("metricsUpdatedAt"))
 
 
+def buffer_channels(
+    env: Mapping[str, str] | None = None, *, transport: httpx.BaseTransport | None = None
+) -> list[str]:
+    """One line per channel the key can post to: what the config's variables need. Read only.
+    Empty without a key. Used while Buffer is being set up."""
+    values = os.environ if env is None else env
+    key = values.get("BUFFER_API_KEY", "").strip()
+    if not key:
+        return []
+    found = []
+    with httpx.Client(transport=transport, timeout=20.0) as client:
+
+        def ask(query: str) -> dict[str, Any]:
+            response = client.post(
+                URL,
+                json={"query": query},
+                headers={"Authorization": f"Bearer {key}"},
+            )
+            body = _json(response)
+            if response.status_code != 200 or not isinstance(body.get("data"), dict):
+                why = ", ".join(_codes(body)) or f"HTTP {response.status_code}"
+                raise ToolError(f"buffer: can't list the channels ({why})")
+            data: dict[str, Any] = body["data"]
+            return data
+
+        for organization in ask(ORGANIZATIONS)["account"]["organizations"]:
+            wanted = json.dumps(str(organization["id"]))
+            channels = ask(
+                f"query {{ channels(input: {{ organizationId: {wanted} }}) {{ id name service }} }}"
+            )["channels"]
+            found += [
+                f"organization {organization['id']}, channel {c['id']}: {c['service']}, {c['name']}"
+                for c in channels
+            ]
+    return found
+
+
 def _json(response: httpx.Response) -> dict[str, Any]:
     try:
         body = response.json()
@@ -288,6 +341,10 @@ def buffer_from_env(
         need(facts.buffer.api_key_env),
         need(facts.buffer.organization_id_env),
         {alias: need(c.channel_id_env or "") for alias, c in channels.items()},
-        first_comment_on=frozenset(a for a, c in channels.items() if c.platform == "linkedin"),
+        first_comment_on=frozenset(
+            a
+            for a, c in channels.items()
+            if c.platform == "linkedin" and facts.buffer.first_comments
+        ),
         transport=transport,
     )

@@ -34,7 +34,7 @@ from measured_ops.posting.attempts import (
     PublishAttempts,
     attempts_from_env,
 )
-from measured_ops.posting.buffer import BufferPublisher, buffer_from_env
+from measured_ops.posting.buffer import BufferPublisher, buffer_channels, buffer_from_env
 from measured_ops.tools.config import tools_config_from_env
 from measured_ops.tools.errors import ScopeError, ToolConfigError, ToolError, ToolUnavailableError
 from measured_ops.tools.mcp import build_executors, executors_from_env
@@ -430,6 +430,25 @@ async def test_buffer_metrics() -> None:
 
     buffer, _ = _buffer(lambda _: _data(post={"metrics": None, "metricsUpdatedAt": None}))
     assert await buffer.read_metrics(PublishedRef("b1")) is None
+
+
+def test_the_key_alone_lists_the_channels() -> None:
+    def answer(request: httpx.Request) -> httpx.Response:
+        assert request.headers["authorization"] == f"Bearer {SECRET}"
+        body = json.loads(request.content)
+        if "organizations" in body["query"]:
+            return _data(account={"organizations": [{"id": "org-1"}]})
+        assert 'channels(input: { organizationId: "org-1" })' in body["query"]
+        return _data(channels=[{"id": "chan-1", "name": "Demo", "service": "linkedin"}])
+
+    env = {"BUFFER_API_KEY": SECRET}
+    assert buffer_channels(env, transport=httpx.MockTransport(answer)) == [
+        "organization org-1, channel chan-1: linkedin, Demo"
+    ]
+    assert buffer_channels({}) == []
+    refused = httpx.MockTransport(lambda _: httpx.Response(401, json={}))
+    with pytest.raises(ToolError, match="HTTP 401"):
+        buffer_channels(env, transport=refused)
 
 
 def test_buffer_names_the_missing_variable() -> None:

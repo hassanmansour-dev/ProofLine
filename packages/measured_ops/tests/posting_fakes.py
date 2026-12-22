@@ -12,6 +12,11 @@ from measured_ops.posting import LinkResult, PostingFacts, PublishedRef, load_po
 from measured_ops.tools.specs import PUBLISH_POST, PublishParams
 
 TEXT = "A gate stops the run.\n\nYou read it, then you decide."
+VIDEO = {
+    "path": "00000000-0000-4000-8000-000000000001.mp4",
+    "name": "episode.mp4",
+    "size": 1000,
+}
 COMMENT = "Sources:\nhttps://example.com/page"
 
 
@@ -52,6 +57,7 @@ class FakeService:
     def __init__(self) -> None:
         self.posts: list[tuple[str, str, str | None]] = []
         self.calls: list[str] = []
+        self.videos: list[str | None] = []
         self.fail_after: BaseException | None = None
         self.fail_before: BaseException | None = None
         self.fail_find: BaseException | None = None
@@ -67,9 +73,15 @@ class FakeService:
         return None
 
     async def publish(
-        self, key: str, channel: str, text: str, first_comment: str | None
+        self,
+        key: str,
+        channel: str,
+        text: str,
+        first_comment: str | None,
+        video_url: str | None = None,
     ) -> PublishedRef:
         self.calls.append("publish")
+        self.videos.append(video_url)
         if self.fail_before:
             error, self.fail_before = self.fail_before, None
             raise error

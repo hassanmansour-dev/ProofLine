@@ -17,7 +17,7 @@ from pydantic import BaseModel, ConfigDict
 from measured_ops.posting.facts import PostingFacts
 from measured_ops.posting.figures import find_figures
 from measured_ops.posting.links import LinkChecker, find_links
-from measured_ops.tools.specs import PublishParams
+from measured_ops.tools.specs import PublishParams, megabytes
 
 Level = Literal["ok", "warn", "hold"]
 MAX_LINKS = 10
@@ -410,6 +410,26 @@ def check_channel(params: PublishParams, facts: PostingFacts) -> PostCheck:
     return PostCheck(id="channel", level="ok", note="No business offer in the text.")
 
 
+# 11 ── video ────────────────────────────────────────────────────────────────────────────
+
+# Buffer's help center: MP4, up to 200 MB on LinkedIn. The other platforms allow more.
+VIDEO_MAX = 200_000_000
+
+
+def check_video(params: PublishParams, facts: PostingFacts) -> PostCheck:
+    """Only what the file's size and the channel say. What is in it is his to watch."""
+    if params.video is None:
+        return PostCheck(id="video", level="ok", note="No video.")
+    if facts.channel(params.channel).platform == "email":
+        return PostCheck(id="video", level="hold", note="An email can't carry a video.")
+    size = megabytes(params.video.size)
+    if params.video.size > VIDEO_MAX:
+        note = f"{size}, over the {megabytes(VIDEO_MAX)} limit."
+        return PostCheck(id="video", level="hold", note=note)
+    note = f"{size}. Nothing here checks what is in it: watch it before you approve."
+    return PostCheck(id="video", level="warn", note=note)
+
+
 async def check_post(
     params: PublishParams, facts: PostingFacts, links: LinkChecker
 ) -> list[PostCheck]:
@@ -426,6 +446,7 @@ async def check_post(
         check_hashtags(params, facts),
         check_french(params, facts),
         check_channel(params, facts),
+        check_video(params, facts),
     ]
 
 

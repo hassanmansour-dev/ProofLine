@@ -19,6 +19,7 @@ import psycopg
 from psycopg import sql
 
 SCHEMA = Path(__file__).parent / "sql" / "ops_schema.sql"
+MEDIA = SCHEMA.with_name("ops_media.sql")
 PASSWORD = "test-only"
 CLAIMS = json.dumps({"sub": "00000000-0000-0000-0000-0000000000aa"})
 STAND_INS = """
@@ -30,6 +31,11 @@ do $$ begin
 end $$;
 create function public.is_waitlist_admin() returns boolean language sql stable
   as $f$ select coalesce(current_setting('test.admin', true), '') = 'yes' $f$;
+create schema storage;
+create table storage.buckets (id text primary key, name text, public boolean,
+  allowed_mime_types text[]);
+create table storage.objects (bucket_id text, name text);
+alter table storage.objects enable row level security;
 """
 
 
@@ -99,6 +105,7 @@ def ops_database(server_url: str) -> Iterator[OpsDb]:
         with psycopg.connect(admin_url, autocommit=True) as conn:
             conn.execute(STAND_INS)
             conn.execute(SCHEMA.read_bytes())
+            conn.execute(MEDIA.read_bytes())
             conn.execute(sql.SQL("alter role ops_worker password {}").format(sql.Literal(PASSWORD)))
         yield OpsDb(admin_url, _with(server_url, database=name, user="ops_worker"))
     finally:
