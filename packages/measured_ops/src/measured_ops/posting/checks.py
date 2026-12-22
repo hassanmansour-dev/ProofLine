@@ -1,5 +1,5 @@
-"""The nine pre-publish checks (ADR-0025): pure functions over the params and the posting
-config, and the link check through a port. `check_post` runs all nine, always, in order, so
+"""The pre-publish checks (ADR-0025): pure functions over the params and the posting
+config, and the link check through a port. `check_post` runs them all, always, in order, so
 the human sees the full list. "hold" means it can't be published; "warn" is his call.
 
 They are nets, not proof: the text still ends with his reading and his tap.
@@ -387,10 +387,25 @@ def check_french(params: PublishParams, facts: PostingFacts) -> PostCheck:
     return PostCheck(id="french", level="ok", note="No obvious problem. Read it aloud once.")
 
 
+# 10 ── right channel ────────────────────────────────────────────────────────────────────
+
+
+def check_channel(params: PublishParams, facts: PostingFacts) -> PostCheck:
+    """A workshop is the company's offer, so a post about one never goes on his own profile."""
+    if not facts.channel(params.channel).personal:
+        return PostCheck(id="channel", level="ok", note="A company channel.")
+    found = [t for t in facts.business_terms if _has_word(_all_text(params), t)]
+    if found:
+        note = f"Mentions {_list(found)}: this goes on a company channel, not a personal one."
+        return PostCheck(id="channel", level="hold", note=note)
+    return PostCheck(id="channel", level="ok", note="No business offer in the text.")
+
+
 async def check_post(
     params: PublishParams, facts: PostingFacts, links: LinkChecker
 ) -> list[PostCheck]:
-    """All nine checks, in the brief's order. ScopeError if the channel isn't configured."""
+    """The nine checks in the brief's order, then the channel's own. ScopeError if it
+    isn't configured."""
     return [
         check_email_footer(params, facts),
         check_statistic(params, facts),
@@ -401,6 +416,7 @@ async def check_post(
         check_length(params, facts),
         check_hashtags(params, facts),
         check_french(params, facts),
+        check_channel(params, facts),
     ]
 
 

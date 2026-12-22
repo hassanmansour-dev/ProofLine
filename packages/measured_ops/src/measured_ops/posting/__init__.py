@@ -1,4 +1,4 @@
-"""Publishing one approved post (ADR-0025): config and facts, the nine pre-publish checks,
+"""Publishing one approved post (ADR-0025): config and facts, the pre-publish checks,
 the connectors and the executor. The action itself, `publish_post`, is in `tools.specs`.
 """
 

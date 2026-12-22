@@ -52,7 +52,8 @@ def test_the_base_package_never_imports_mcp() -> None:
 
     code = (
         "import sys; import measured_ops, measured_ops.supervisor, measured_ops.tools, "
-        "measured_ops.tools.config, measured_ops.posting, measured_ops.checks; assert 'mcp' not in sys.modules, 'mcp imported'"
+        "measured_ops.tools.config, measured_ops.posting, measured_ops.checks, "
+        "measured_ops.planning; assert 'mcp' not in sys.modules, 'mcp imported'"
     )
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr

@@ -258,8 +258,11 @@ class Outcome:
     timed_out: bool = False  # ... because it took longer than the execute timeout
 
 
-def _cfg(thread_id: str) -> Any:
+def run_config(thread_id: str) -> Any:
     return {"configurable": {"thread_id": thread_id}, "recursion_limit": RECURSION_LIMIT}
+
+
+_cfg = run_config
 
 
 def _reason(exc: ValidationError) -> str:
@@ -310,6 +313,14 @@ class Inbox:
         self._started = False
         self._locks: dict[str, asyncio.Lock] = {}
         self._lock_users: dict[str, int] = {}  # so a lock is dropped once nobody holds it
+
+    @property
+    def revising(self) -> bool:
+        """A revision is queued or running in this process (the bridge asks, ADR-0024)."""
+        return bool(self._revisions)
+
+    def is_revising(self, thread_id: str) -> bool:
+        return thread_id in self._revisions
 
     async def _thread_ids(self) -> list[str]:
         seen: dict[str, None] = {}

@@ -1,5 +1,8 @@
 # Approval inbox: run it and reach it from your phone
 
+> This is the local surface. With `MEASURED_OPS_APPROVAL_SURFACE=admin` it stays off and
+> approvals happen in `/admin` (ADR-0024, `docs/ADMIN_WORKER.md`).
+
 The inbox (C4, ADR-0017) lists the actions waiting at the supervisor's gate. You
 approve or reject each one; the run resumes from its checkpoint. It runs on your own
 machine, on `127.0.0.1` only, and your phone reaches it over **Tailscale Serve**

@@ -22,6 +22,7 @@ from measured_ops.inbox.web import create_inbox_app
 from measured_ops.judge_log import JudgeLog
 from measured_ops.policy import load_policy
 from measured_ops.prices import load_model_prices
+from measured_ops.surface import approval_surface
 from measured_ops.tools.errors import ToolConfigError
 from measured_ops.tools.executors import Executors
 
@@ -42,6 +43,10 @@ def serve(
 
     checkpointer_url()
     try:
+        if approval_surface() == "admin":
+            raise InboxConfigError(
+                "MEASURED_OPS_APPROVAL_SURFACE=admin: approvals happen in /admin (ADR-0024)"
+            )
         settings = InboxSettings.from_env()
         if executors is None:
             executors = _executors_from_env()

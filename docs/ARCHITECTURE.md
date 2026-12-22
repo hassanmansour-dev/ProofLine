@@ -292,7 +292,8 @@ propose actions; they never execute anything that leaves the system.
 bundled at `measured_ops/config/approval_policy.demo.toml` (rows from GROW-69, plus
 `bulk_export_personal_data` and `act_outside_own_systems` as `"never"`, and
 `approve_draft` as `"approval"` since C8; since C5 `schedule_calendar_block` as
-`"approval"` (C3) in place of `schedule_internal_block`, and `triage_ticket` stays `"auto"`);
+`"approval"` (C3) in place of `schedule_internal_block`, and `triage_ticket` stays `"auto"`;
+since C6 `assign_task` as `"auto"` and `approve_plan` as `"approval"`);
 `load_policy(path)` reads the private one. `decide(action)`:
 
 1. row is `"never"` → **never**: blocked, logged at WARNING (id, type, task; never the
@@ -458,14 +459,14 @@ post on one channel.
   path; `MEASURED_OPS_POSTING_CONFIG`, or `[posting] config` in the tools config): channels,
   approved figures with their source, the author's title and banned titles, the book price
   flag, episodes, limits, and `[buffer]` (off by default; env var names, never values).
-- `checks.py`: `check_post(params, facts, links) -> list[PostCheck]`, nine checks in a fixed
+- `checks.py`: `check_post(params, facts, links) -> list[PostCheck]`, ten checks in a fixed
   order, `{id, level: ok|warn|hold, note}`: `email_footer`, `statistic`, `title`, `link`,
-  `book_price`, `episode`, `length`, `hashtags`, `french`. Pure but for `link`, which goes
+  `book_price`, `episode`, `length`, `hashtags`, `french`, `channel`. Pure but for `link`, which goes
   through the `LinkChecker` port; `HttpLinkChecker` takes https names only, refuses any
   non-public address, connects to the address it checked and re-checks each redirect.
 - `measured_ops/checks.py`: `ActionChecks` (an async callable, `PendingAction` → list of
   dicts) and `build_action_checks(facts, links)`, for whatever shows the waiting action.
-- `executor.py`: `PublishExecutor` runs the nine checks again (any hold raises
+- `executor.py`: `PublishExecutor` runs the checks again (any hold raises
   `PostHeldError`), then looks for the post before publishing it. `attempts.py` records each
   attempt before it is sent (Postgres with `MEASURED_OPS_LOGS_URL`, else files). An attempt
   that may have gone out and can't be found raises `PublishUncertainError` and is never sent
@@ -475,6 +476,28 @@ post on one channel.
   `BufferPublisher` over Buffer's GraphQL API, never run against the real one yet.
 - e2e (`tests/test_posting_e2e.py`): pause in another process, approve, published once;
   rejection, a hold, a crash after publishing and a lost answer, on SQLite and Postgres.
+**Orchestrator** (`planning/`, C6, ADR-0026). Plain Python, no model.
+- `config.py`: `PlanConfig` from TOML (`load_plan_config(path)`; the bundled
+  `config/plan.demo.toml` when no path; `MEASURED_OPS_PLAN_CONFIG`): time zone, weekly blocks
+  (`work` or `review`), block length, weekly limit, JQL (one that names a due date is
+  refused), blocked statuses and labels, and label → agent routes. `assignable` = the routes'
+  agents.
+- `planner.py` (pure): `plan_week(config, IsoWeek, issues, events=, last_week=, now=)` →
+  `WeekPlan`: placements, assignments, later (with a reason), blocked. Free time is the work
+  blocks minus events, computed in UTC. Blocks an earlier plan put on the calendar are
+  recognised by title (`KEY title [2026-W49]`): ahead → kept, passed → the ticket slipped.
+- `draft.py`: the Sunday review draft. `text.py`: bounds and escapes ticket titles.
+- `agent.py`: `OrchestratorAgent(config, jira, calendar, jobs=, clock=)`, name
+  `orchestrator`, optional `Task.inputs["week"]`; default: the week that tomorrow is in.
+  Proposes `approve_plan` (no spec, no executor), then blocks, then `assign_task`, at most 10
+  actions. A revision with feedback fails with the reason: nothing reads the feedback.
+- `build.py`: `build_orchestrator(tools_config, plan_config, jobs=)` and
+  `with_task_assignment(executors, queue, plan_config)`.
+- `assign_task` (`tools/specs.py`, `AssignParams`; `AssignTaskExecutor` over the `JobQueue`
+  port): keyed by agent, ticket and ISO week; only agents in `ToolScope.agents`, never the
+  orchestrator; `evaluate` refuses it from any other agent.
+- e2e (`tests/test_plan_e2e.py`): demo tracker and calendar over stdio MCP, SQLite and
+  Postgres.
 
 **Staging pieces** (C10, ADR-0023).
 - Kill switch (`killswitch.py`): a file (`MEASURED_OPS_KILL_SWITCH_PATH`, absolute;
@@ -603,6 +626,17 @@ it only moves it to `ready`: no executor is ever registered for `approve_draft`.
 marks) and `render.sources_comment` as the first comment. `ContentAgent(deps, judge_log,
 channels=...)` is given the alias → connector map; `proofline propose --channel` uses it. The
 critic's score stays inside the agent (in the summary), never `eval_scores`.
+
+**The admin surface** (ADR-0024). With `MEASURED_OPS_APPROVAL_SURFACE=admin` the local inbox
+stays off and `/admin`, a page in the Measured portal's repo, takes its place.
+- `ops_store.py`: the `ops` schema behind the `OpsStore` port; `payload_hash`; `WorkerLock`
+  (one worker per database). The worker's login can't write a decision.
+- `bridge.py`: `Bridge.tick()` mirrors open runs into rows, acts on recorded decisions
+  through `Inbox.decide`, continues stopped runs (five starts without progress at most) and
+  claims one job.
+- `admin_worker.py`: settings that fail closed, the loop, digests at 07:00 and 21:00 into
+  `ops.digests`, the retention purge. `docs/ADMIN_WORKER.md` is how to run it.
+- `killswitch.AdminKillSwitch`: the file or the row in /admin; unreadable counts as on.
 
 ## 14. Docs
 

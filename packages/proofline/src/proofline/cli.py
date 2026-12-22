@@ -355,6 +355,36 @@ def inbox() -> None:
 
 
 @app.command()
+def worker() -> None:
+    """Run the agents behind /admin: queued jobs, his decisions, digests (ADR-0024).
+
+    Settings: docs/ADMIN_WORKER.md. It exits with 2 when they are unusable. The judge log
+    and the record of what was posted go to the same database, so nothing is lost when the
+    machine is replaced.
+    """
+    from measured_ops import admin_worker  # needs measured-ops[postgres]
+    from measured_ops.pg_logs import ENV as LOGS_ENV
+    from measured_ops.tools.errors import ToolError
+    from proofline.worker import build_wiring
+
+    # force: the format is part of what a hosted log shows, and libraries may set one first
+    logging.basicConfig(
+        level=logging.INFO, format="%(levelname)s %(name)s: %(message)s", force=True
+    )
+    deps = _deps_or_exit()
+    try:
+        settings = admin_worker.WorkerSettings.from_env()
+        os.environ.setdefault(LOGS_ENV, settings.db_url)
+        wire, rows, judge_log = build_wiring(deps)
+    except (admin_worker.WorkerConfigError, ToolError, ValueError, OSError) as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+    raise typer.Exit(
+        code=asyncio.run(admin_worker.serve(settings, wire, rows=rows, judge_log=judge_log))
+    )
+
+
+@app.command()
 def mermaid() -> None:
     """Print the graph as mermaid."""
     print(build_graph().compile().get_graph().draw_mermaid())

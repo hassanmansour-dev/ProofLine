@@ -35,6 +35,9 @@ class _Model(BaseModel):
 class Channel(_Model):
     platform: Platform
     connector: Connector = "manual"
+    personal: bool = Field(
+        default=False, description="His own profile: business offers don't go here."
+    )
     channel_id_env: str | None = Field(
         default=None, pattern=ENV_NAME, description="Env var with the channel's id in Buffer."
     )
@@ -115,6 +118,8 @@ class PostingFacts(_Model):
     author: Author
     statistics: tuple[Statistic, ...] = ()
     book: Book = Book()
+    # A post with one of these words is a business offer: company channels only.
+    business_terms: tuple[str, ...] = ()
     episodes: tuple[Episode, ...] = ()
     email: Email | None = None
     limits: dict[Platform, Limits] = Field(default_factory=dict)

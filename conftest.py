@@ -62,6 +62,9 @@ def _no_developer_runtime_config(monkeypatch: pytest.MonkeyPatch) -> None:
         "MEASURED_OPS_BUDGET_PATH",
         "MEASURED_OPS_TOOLS_CONFIG",
         "MEASURED_OPS_POSTING_CONFIG",
+        "MEASURED_OPS_PLAN_CONFIG",
+        "MEASURED_OPS_DB_URL",
+        "MEASURED_OPS_APPROVAL_SURFACE",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -88,7 +91,9 @@ def _postgres_logs_only_in_the_test_database(monkeypatch: pytest.MonkeyPatch) ->
     def guarded(self: Any, url: str, *args: Any, **kwargs: Any) -> None:
         test_db = os.environ.get("MEASURED_OPS_TEST_DATABASE_URL", "")
         is_pg = url.startswith(("postgresql://", "postgres://"))
-        if is_pg and not (test_db and url.startswith(test_db)):
+        host = test_db.rpartition("@")[2].partition("/")[0]
+        throwaway = bool(host) and f"@{host}/ops_t_" in url  # tests/ops_db.py makes these
+        if is_pg and not (test_db and url.startswith(test_db)) and not throwaway:
             raise AssertionError("a test tried to open real Postgres logs; use the test database")
         original(self, url, *args, **kwargs)
 

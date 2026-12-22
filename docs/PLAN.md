@@ -278,6 +278,24 @@ from this section and GROW-84, for his review on the PR.
 **Done when:** e2e passes in CI and the private config passes `tools check` against the
 real servers.
 
+### C6 · Orchestrator: the weekly plan (GROW-85) ✅ built on branch `ops/orchestrator`
+
+Waits on: C5. Built beside C5's last open items with Hassan's go (2026-12-22). Decisions:
+ADR-0026. Plain Python, no model.
+
+- [x] Pure planner (`measured_ops.planning`): tickets in the configured order, whole blocks
+  inside the configured plan blocks only, busy time taken out, clock changes safe
+- [x] Slipped tickets get one new block; what doesn't fit moves to a later week; no due
+  dates read or shown
+- [x] Orchestrator agent, read ports only: the Sunday review draft (`approve_plan`, runs
+  nothing), calendar blocks (approval), `assign_task` (auto, configured agents only, never
+  itself, one per ticket and week)
+- [x] e2e: a sample week in, a plan out, a queued task run by a stub agent, a block approved
+  in another process and applied once, the same week planned twice (SQLite + Postgres)
+- [ ] Worker: the Postgres `JobQueue`, running queued jobs, and a plan every Sunday
+- [ ] Hassan: real plan blocks, JQL and label routes in measured-ops-private
+  (`MEASURED_OPS_PLAN_CONFIG`)
+
 ### C9 · A week of real use (GROW-88)
 
 Waits on: C8 ✅. **Runs in parallel with C5** (Hassan, 2026-11-16): Hassan uses the
@@ -320,8 +338,9 @@ branch `c10/staging-jobs` (Hassan's go, 2026-11-23); nothing here waits on C9.
   digest reaches the phone (a channel is "message a real person": his decision)
 - [ ] Hassan: where the worker and inbox run (his machine or hosted), then the deploy
   (an approval-policy action), then 3 unattended days with digests arriving
-- [ ] After C6 (it creates tasks): a daily cap, and revisions moved from the inbox to the
-  worker (ADR-0019)
+- [x] Approvals in `/admin`, with a hosted worker that acts on them (ADR-0024; Hassan's
+  go, 2026-12-22): revisions run there, digests are shown in `/admin`
+- [ ] After C6 (it creates tasks): a daily cap
 
 **Done when:** it runs unattended for 3 days with digests arriving.
 

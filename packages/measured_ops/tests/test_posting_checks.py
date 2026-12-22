@@ -1,4 +1,4 @@
-"""The nine pre-publish checks (ADR-0025), each passing and failing, on the demo config."""
+"""The pre-publish checks (ADR-0025), each passing and failing, on the demo config."""
 
 from __future__ import annotations
 
@@ -26,6 +26,7 @@ IDS = [
     "length",
     "hashtags",
     "french",
+    "channel",
 ]
 
 
@@ -33,13 +34,13 @@ async def _check(
     id_: str, facts_: Any = None, links: FakeLinks | None = None, **params: Any
 ) -> PostCheck:
     checks = await check_post(post(**params), facts_ or facts(), links or FakeLinks())
-    assert [c.id for c in checks] == IDS  # all nine, every time, in order
+    assert [c.id for c in checks] == IDS  # all of them, every time, in order
     assert all(c.note for c in checks)
     assert not any("\u2014" in c.note or "!" in c.note for c in checks)
     return next(c for c in checks if c.id == id_)
 
 
-async def test_a_clean_post_passes_all_nine() -> None:
+async def test_a_clean_post_passes_everything() -> None:
     assert {c.level for c in await check_post(post(), facts(), FakeLinks())} == {"ok"}
 
 
@@ -240,6 +241,19 @@ async def test_french(text: str, note: str | None) -> None:
 
 async def test_french_rules_leave_an_english_post_alone() -> None:
     assert (await _check("french", text='Rule: "test" 5% more.')).level == "ok"
+
+
+@pytest.mark.parametrize(
+    ("channel", "text", "level"),
+    [
+        ("linkedin_personal", "Our next workshop has two seats left.", "hold"),
+        ("linkedin_personal", "Workshopping an idea tonight.", "ok"),
+        ("linkedin_page", "Our next workshop has two seats left.", "ok"),
+    ],
+)
+async def test_a_workshop_goes_on_the_company_page(channel: str, text: str, level: str) -> None:
+    found = await _check("channel", channel=channel, text=text)
+    assert found.level == level
 
 
 async def test_an_unknown_channel_is_refused() -> None:

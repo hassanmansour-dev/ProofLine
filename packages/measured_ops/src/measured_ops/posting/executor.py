@@ -1,7 +1,7 @@
 """`publish_post`'s executor (ADR-0025): check again, look, then publish at most once.
 
 1. A post whose success is on record is "already_applied"; nothing else runs.
-2. The nine checks run again: the config, or a link, may have changed since the approval.
+2. The checks run again: the config, or a link, may have changed since the approval.
    Any "hold" raises `PostHeldError` and nothing is sent.
 3. A manual channel sends nothing: the outcome is "manual", a human posts it.
 4. Look before writing: a post with this text on this channel is "already_applied".

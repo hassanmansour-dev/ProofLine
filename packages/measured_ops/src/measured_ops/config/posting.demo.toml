@@ -6,12 +6,16 @@
 
 version = 1
 
+# A post with one of these words goes only to channels that aren't `personal`.
+business_terms = ["workshop", "workshops", "atelier", "ateliers"]
+
 # alias -> platform (linkedin, tiktok, reels, email) and connector.
 # manual: nothing is sent, you copy the approved text and post it. The default.
 # buffer: published through Buffer right after approval. Needs [buffer] enabled = true and
 #         channel_id_env, the variable holding the channel's id.
 [channels.linkedin_personal]
 platform = "linkedin"
+personal = true
 connector = "manual"
 
 [channels.linkedin_page]

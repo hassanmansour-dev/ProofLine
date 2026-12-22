@@ -35,13 +35,16 @@ from measured_ops.tools.ports import (
     JiraIssue,
     JiraReads,
     JiraWrites,
+    JobQueue,
 )
 from measured_ops.tools.specs import (
     APPROVE_DRAFT,
+    ASSIGN_TASK,
     CALENDAR_BLOCK,
     SPECS,
     TRIAGE,
     ActionSpec,
+    AssignParams,
     BlockParams,
     ToolScope,
     TriageParams,
@@ -152,6 +155,23 @@ class CalendarBlockExecutor:
         return Execution("applied", f"block added to calendar {p.calendar}", event_id)
 
 
+class AssignTaskExecutor:
+    """`assign_task` (C6, ADR-0026): queues the task unless its key is already queued."""
+
+    spec: ActionSpec[Any] = ASSIGN_TASK
+
+    def __init__(self, queue: JobQueue) -> None:
+        self.queue = queue
+
+    async def run(self, params: Any) -> Execution:
+        p: AssignParams = params
+        key = self.spec.key(p)
+        if job := await self.queue.find(key):
+            return Execution("already_applied", f"task already queued for {p.agent}", job)
+        job = await self.queue.enqueue(key, p.agent, p.goal, p.inputs, p.issue)
+        return Execution("applied", f"task queued for {p.agent}", job)
+
+
 class Executors:
     """The executors for this deployment, and the scope they may touch."""
 
@@ -171,6 +191,10 @@ class Executors:
     @property
     def types(self) -> frozenset[str]:
         return frozenset(self._by_type)
+
+    def extended(self, executor: Executor, scope: ToolScope) -> Executors:
+        """These executors plus one more, with `scope` in place of the current one."""
+        return Executors([*self._by_type.values(), executor], scope)
 
     def check(self, action: PendingAction) -> Any:
         """Params, target, preview and scope; returns the params. Raises

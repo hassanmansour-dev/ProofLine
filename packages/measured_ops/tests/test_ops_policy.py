@@ -18,6 +18,7 @@ AUTO = [
     "draft_content",
     "research",
     "triage_ticket",
+    "assign_task",  # C6: one task for one configured agent (ADR-0026)
     "run_tests",
     "run_evals",
 ]
@@ -25,6 +26,7 @@ APPROVAL = [
     "publish_public",
     "approve_draft",  # C8: the content agent's draft, never executed (ADR-0019)
     "publish_post",  # ADR-0025: one post on one channel
+    "approve_plan",  # C6: the weekly plan draft, never executed (ADR-0026)
     "schedule_calendar_block",  # C3 review, C5: each calendar block is approved
     "deploy_production",
     "spend_money",

@@ -43,7 +43,12 @@ def _block(**kw: object) -> BlockParams:
 def test_approve_draft_is_never_executable() -> None:
     # ADR-0019: no spec, so no executor and no executable check, now and in C5
     assert APPROVE_DRAFT not in SPECS
-    assert {"triage_ticket", "schedule_calendar_block", "publish_post"} <= set(SPECS)
+    assert set(SPECS) == {
+        "triage_ticket",
+        "schedule_calendar_block",
+        "publish_post",
+        "assign_task",
+    }
 
 
 def test_triage_preview_says_exactly_what_runs() -> None:

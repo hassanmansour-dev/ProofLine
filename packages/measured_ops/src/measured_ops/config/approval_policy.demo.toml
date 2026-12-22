@@ -16,6 +16,9 @@ draft_content = "auto"
 research = "auto"
 # ticket triage on the configured projects: a move, labels, priority (C5, ADR-0022)
 triage_ticket = "auto"
+# one task for one configured agent: internal, and what that agent proposes is still
+# gated on its own (C6, ADR-0026)
+assign_task = "auto"
 run_tests = "auto"
 run_evals = "auto"
 
@@ -25,6 +28,8 @@ publish_public = "approval"
 approve_draft = "approval"
 # one post on one configured channel, published after his yes (ADR-0025); "auto" is refused
 publish_post = "approval"
+# the Sunday review draft of the week; approving it runs nothing (C6, ADR-0026)
+approve_plan = "approval"
 # a block on a personal calendar: Hassan approves each one (C3 review; C5, ADR-0022)
 schedule_calendar_block = "approval"
 deploy_production = "approval"

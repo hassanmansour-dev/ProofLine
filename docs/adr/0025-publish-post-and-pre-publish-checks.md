@@ -25,7 +25,9 @@ to look for the post before retrying a request that timed out.
    price, episode order, length, hashtags, French. Rules in code, facts in a TOML config; the
    real config is private. They run for the approval page (`ActionChecks`) and **again in the
    executor**, where any hold refuses. A link can break, and the config can change, between
-   the two. All nine always report, so he sees what was looked at.
+   the two. A tenth keeps
+   business offers (`business_terms`, e.g. a workshop) off channels marked `personal`. All
+   of them always report, so he sees what was looked at.
    - A figure passes only if the config lists it with a source. Figures are compared by value
      (`35%` = `35 percent` = `35 pour cent`). Small counts and durations are not figures here.
    - The link check reads an address that came from a draft, so it is written against SSRF:
