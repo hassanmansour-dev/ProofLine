@@ -76,6 +76,8 @@ POSTS = f"""query Posts($input: PostsInput!, $after: String) {{
     pageInfo {{ hasNextPage endCursor }}
   }}
 }}"""
+ORGANIZATIONS = "query { account { organizations { id } } }"
+CHANNELS = "query Channels($input: ChannelsInput!) { channels(input: $input) { id name service } }"
 _ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 
 
@@ -260,6 +262,40 @@ class BufferPublisher:
         except (KeyError, TypeError, ValueError):
             raise ToolError("buffer: can't read the metrics (unexpected answer)") from None
         return PostMetrics(metrics, post.get("metricsUpdatedAt"))
+
+
+def buffer_channels(
+    env: Mapping[str, str] | None = None, *, transport: httpx.BaseTransport | None = None
+) -> list[str]:
+    """One line per channel the key can post to: what the config's variables need. Read only.
+    Empty without a key. Used while Buffer is being set up."""
+    values = os.environ if env is None else env
+    key = values.get("BUFFER_API_KEY", "").strip()
+    if not key:
+        return []
+    found = []
+    with httpx.Client(transport=transport, timeout=20.0) as client:
+
+        def ask(query: str, variables: Mapping[str, Any]) -> dict[str, Any]:
+            response = client.post(
+                URL,
+                json={"query": query, "variables": variables},
+                headers={"Authorization": f"Bearer {key}"},
+            )
+            body = _json(response)
+            if response.status_code != 200 or not isinstance(body.get("data"), dict):
+                why = ", ".join(_codes(body)) or f"HTTP {response.status_code}"
+                raise ToolError(f"buffer: can't list the channels ({why})")
+            data: dict[str, Any] = body["data"]
+            return data
+
+        for organization in ask(ORGANIZATIONS, {})["account"]["organizations"]:
+            channels = ask(CHANNELS, {"input": {"organizationId": organization["id"]}})["channels"]
+            found += [
+                f"organization {organization['id']}, channel {c['id']}: {c['service']}, {c['name']}"
+                for c in channels
+            ]
+    return found
 
 
 def _json(response: httpx.Response) -> dict[str, Any]:
