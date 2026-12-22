@@ -571,6 +571,17 @@ removed, estimated length) and the lesson outline from the planner's outline. Ap
 it only moves it to `ready`: no executor is ever registered for `approve_draft`. The
 critic's score stays inside the agent (in the summary), never `eval_scores`.
 
+**The admin surface** (ADR-0024). With `MEASURED_OPS_APPROVAL_SURFACE=admin` the local inbox
+stays off and `/admin`, a page in the Measured portal's repo, takes its place.
+- `ops_store.py`: the `ops` schema behind the `OpsStore` port; `payload_hash`; `WorkerLock`
+  (one worker per database). The worker's login can't write a decision.
+- `bridge.py`: `Bridge.tick()` mirrors open runs into rows, acts on recorded decisions
+  through `Inbox.decide`, continues stopped runs (five starts without progress at most) and
+  claims one job.
+- `admin_worker.py`: settings that fail closed, the loop, digests at 07:00 and 21:00 into
+  `ops.digests`, the retention purge. `docs/ADMIN_WORKER.md` is how to run it.
+- `killswitch.AdminKillSwitch`: the file or the row in /admin; unreadable counts as on.
+
 ## 14. Docs
 
 `docs/PLAN.md` (ordered steps), `docs/adr/` (decisions), `docs/PROMPTING.md` (prompt

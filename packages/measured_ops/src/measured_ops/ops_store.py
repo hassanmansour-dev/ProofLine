@@ -1,0 +1,500 @@
+"""The `ops` schema in Postgres (ADR-0024): what /admin shows, and the one thing only a
+person writes, a decision.
+
+The tables, their checks and the functions /admin calls live in one migration, in the
+Measured portal's repo (`supabase/migrations/0015_ops.sql`; a copy for the tests is in
+`tests/sql/`). This module is the worker's side. It connects as `ops_worker`, a login that
+can read `ops.decisions` and can't write there: no code in this process can record an
+approval, whatever it tries.
+
+LangGraph's checkpoints stay the source of truth for a run. Everything written here is a
+projection of them, written so that repeating it changes nothing.
+
+`OpsStore` is the port; `PgOpsStore` the adapter; tests use a fake. Contract ids are 32 hex
+characters and the columns are `uuid`: ids are converted at this boundary only.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from collections.abc import AsyncIterator, Mapping, Sequence
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from typing import Any, Literal, Protocol
+from uuid import NAMESPACE_URL, UUID, uuid5
+
+from measured_ops.contracts import ActionOutcome, PendingAction
+from measured_ops.digest import Digest
+
+ENV = "MEASURED_OPS_DB_URL"
+LOCK_KEY = 0x6D6F7073  # "mops": one worker per database
+JOB_NAMESPACE = uuid5(NAMESPACE_URL, "measured-ops/jobs")
+
+RunStatus = Literal["running", "waiting", "succeeded", "failed", "stopped"]
+ApprovalState = Literal[
+    "waiting", "resumed", "applied", "manual", "rejected", "failed", "withdrawn"
+]
+AgentKind = Literal["agent", "node", "executor"]
+
+
+def payload_hash(action: PendingAction) -> str:
+    """What the human approves: SHA-256 of the action's type, target, preview and params as
+    JSON with sorted keys, no spaces, UTF-8. /admin sends back the one it showed."""
+    blob = json.dumps(
+        {
+            "type": action.type,
+            "target": action.target,
+            "preview": action.preview,
+            "params": action.params,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(blob.encode()).hexdigest()
+
+
+@dataclass(frozen=True)
+class Job:
+    """One row of `ops.jobs` this worker has claimed, with its run."""
+
+    id: str
+    agent: str
+    goal: str
+    inputs: Mapping[str, Any]
+    thread_id: str
+    run_id: str
+    jira_key: str | None = None
+    attempts: int = 0  # starts in a row without progress, kept in the row across restarts
+
+
+@dataclass(frozen=True)
+class RecordedDecision:
+    """His tap, as the database holds it."""
+
+    approved: bool
+    feedback: str | None
+    payload_hash: str
+
+
+@dataclass(frozen=True)
+class RunUpdate:
+    status: RunStatus
+    revision: int = 0
+    calls: int = 0
+    tokens: int = 0
+    cost_usd: float | None = None  # None: unknown, never zero
+    error: str | None = None
+
+    @property
+    def finished(self) -> bool:
+        return self.status in ("succeeded", "failed")
+
+
+@dataclass(frozen=True)
+class AgentRow:
+    id: str
+    name: str
+    kind: AgentKind
+    model: str | None = None
+    tools: tuple[str, ...] = ()
+
+
+class OpsStore(Protocol):
+    async def register(self, agents: Sequence[AgentRow]) -> None: ...
+
+    async def heartbeat(self, version: str, note: str | None) -> None: ...
+
+    async def kill_reason(self) -> str | None: ...
+
+    async def claim(self) -> Job | None: ...
+
+    async def open_jobs(self) -> list[Job]: ...
+
+    async def count_start(self, job: Job) -> None: ...
+
+    async def update_run(self, job: Job, update: RunUpdate) -> None: ...
+
+    async def approval_exists(self, action_id: str) -> bool: ...
+
+    async def add_approval(
+        self,
+        job: Job,
+        action: PendingAction,
+        interrupt_id: str,
+        *,
+        checks: Sequence[Mapping[str, Any]],
+        scores: Mapping[str, Any] | None,
+    ) -> None: ...
+
+    async def decision(self, action_id: str) -> RecordedDecision | None: ...
+
+    async def settle(
+        self, action_id: str, state: ApprovalState, outcome: Mapping[str, Any] | None = None
+    ) -> None: ...
+
+    async def record_write(
+        self, job: Job, action: PendingAction, outcome: ActionOutcome, *, approved: bool
+    ) -> None: ...
+
+    async def add_post(
+        self, job: Job, action: PendingAction, outcome: ActionOutcome, *, by_hand: bool
+    ) -> None: ...
+
+    async def add_digest(self, digest: Digest) -> None: ...
+
+    async def purge(self) -> int: ...
+
+
+def db_url_from_env() -> str:
+    """`MEASURED_OPS_DB_URL`, the `ops_worker` login. Raises if it isn't a Postgres URL."""
+    url = os.environ.get(ENV, "").strip()
+    if not url.startswith(("postgresql://", "postgres://")):
+        raise ValueError(f"{ENV} must be a postgresql:// URL for the ops_worker login")
+    return url
+
+
+def kill_reason_now(url: str) -> str | None:
+    """The switch in `ops.controls`, read on a connection of its own. Blocking, with short
+    timeouts: `KillSwitch.check` is called right before a model call or a write, and must
+    see the row as it is now. Raises if the database can't be read."""
+    import psycopg
+
+    with psycopg.connect(url, connect_timeout=5, prepare_threshold=None) as conn:
+        conn.execute("set local statement_timeout = '5s'")
+        row = conn.execute("select killed, reason from ops.controls where id").fetchone()
+    return _reason(row)
+
+
+def _reason(row: Any) -> str | None:
+    if row is None:
+        raise RuntimeError("ops.controls is empty: the kill switch can't be read")
+    killed, reason = row
+    return (reason or "(no reason given)") if killed else None
+
+
+class PgOpsStore:
+    """`OpsStore` on Postgres, through a small pool. Open it with `open_store(url)`."""
+
+    def __init__(self, pool: Any) -> None:
+        self._pool = pool
+
+    async def _run(self, sql: str, params: Sequence[Any] = ()) -> Any:
+        async with self._pool.connection() as conn:
+            return await conn.execute(sql, params)
+
+    async def _one(self, sql: str, params: Sequence[Any] = ()) -> Any:
+        async with self._pool.connection() as conn:
+            return await (await conn.execute(sql, params)).fetchone()
+
+    async def _all(self, sql: str, params: Sequence[Any] = ()) -> list[Any]:
+        async with self._pool.connection() as conn:
+            rows: list[Any] = await (await conn.execute(sql, params)).fetchall()
+            return rows
+
+    async def register(self, agents: Sequence[AgentRow]) -> None:
+        for a in agents:
+            # `status` is Hassan's (off, review, on): set once, never overwritten here.
+            await self._run(
+                "insert into ops.agents (id, name, kind, model, tools, status) "
+                "values (%s, %s, %s, %s, %s, 'review') on conflict (id) do update set "
+                "name = excluded.name, kind = excluded.kind, model = excluded.model, "
+                "tools = excluded.tools, updated_at = now()",
+                (a.id, a.name, a.kind, a.model, list(a.tools)),
+            )
+
+    async def heartbeat(self, version: str, note: str | None) -> None:
+        await self._run(
+            "insert into ops.worker (id, seen_at, version, note) values (true, now(), %s, %s) "
+            "on conflict (id) do update set seen_at = now(), version = excluded.version, "
+            "note = excluded.note",
+            (version, note),
+        )
+
+    async def kill_reason(self) -> str | None:
+        return _reason(await self._one("select killed, reason from ops.controls where id"))
+
+    async def claim(self) -> Job | None:
+        """The oldest queued job of an agent that isn't off, with its run, in one step."""
+        async with self._pool.connection() as conn, conn.transaction():
+            row = await (
+                await conn.execute(
+                    "update ops.jobs set state = 'running', updated_at = now() where id = ("
+                    " select j.id from ops.jobs j join ops.agents a on a.id = j.agent_id"
+                    " where j.state = 'queued' and a.status <> 'off'"
+                    " order by j.created_at limit 1 for update of j skip locked)"
+                    " returning id, agent_id, goal, inputs, jira_key"
+                )
+            ).fetchone()
+            if row is None:
+                return None
+            thread_id = f"ops-{row[0].hex}"  # one thread per job: a revision stays in it
+            run = await (
+                await conn.execute(
+                    "insert into ops.runs (job_id, thread_id, agent_id) values (%s, %s, %s)"
+                    " returning id",
+                    (row[0], thread_id, row[1]),
+                )
+            ).fetchone()
+        return Job(row[0].hex, row[1], row[2], row[3], thread_id, run[0].hex, row[4])
+
+    async def open_jobs(self) -> list[Job]:
+        rows = await self._all(
+            "select j.id, j.agent_id, j.goal, j.inputs, r.thread_id, r.id, j.jira_key, r.attempts"
+            " from ops.runs r join ops.jobs j on j.id = r.job_id"
+            " where r.status in ('running', 'waiting', 'stopped') order by r.started_at"
+        )
+        return [Job(r[0].hex, r[1], r[2], r[3], r[4], r[5].hex, r[6], r[7]) for r in rows]
+
+    async def count_start(self, job: Job) -> None:
+        """Before every start, so a worker that keeps crashing runs out of tries."""
+        await self._run(
+            "update ops.runs set attempts = attempts + 1 where id = %s", (UUID(job.run_id),)
+        )
+
+    async def update_run(self, job: Job, update: RunUpdate) -> None:
+        job_state = {
+            "running": "running",
+            "stopped": "running",
+            "waiting": "waiting",
+            "succeeded": "done",
+            "failed": "failed",
+        }[update.status]
+        async with self._pool.connection() as conn, conn.transaction():
+            await conn.execute(
+                "update ops.runs set status = %s, revision = %s, calls = %s, tokens = %s,"
+                " cost_usd = %s, error = %s, attempts = case when %s then attempts else 0 end,"
+                " finished_at = case when %s then coalesce(finished_at, now()) end where id = %s",
+                (
+                    update.status,
+                    update.revision,
+                    update.calls,
+                    update.tokens,
+                    update.cost_usd,
+                    update.error,
+                    update.status == "running",
+                    update.finished,
+                    UUID(job.run_id),
+                ),
+            )
+            await conn.execute(
+                "update ops.jobs set state = %s, updated_at = now()"
+                " where id = %s and state is distinct from %s",
+                (job_state, UUID(job.id), job_state),
+            )
+
+    async def approval_exists(self, action_id: str) -> bool:
+        row = await self._one("select 1 from ops.approvals where id = %s", (UUID(action_id),))
+        return row is not None
+
+    async def add_approval(
+        self,
+        job: Job,
+        action: PendingAction,
+        interrupt_id: str,
+        *,
+        checks: Sequence[Mapping[str, Any]],
+        scores: Mapping[str, Any] | None,
+    ) -> None:
+        from psycopg.types.json import Jsonb
+
+        await self._run(
+            "insert into ops.approvals (id, run_id, interrupt_id, type, target, preview, params,"
+            " payload_hash, risk_level, checks, eval)"
+            " values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) on conflict (id) do nothing",
+            (
+                UUID(action.id),
+                UUID(job.run_id),
+                interrupt_id,
+                action.type,
+                action.target,
+                action.preview,
+                Jsonb(action.params),
+                payload_hash(action),
+                action.risk_level,
+                Jsonb([dict(c) for c in checks]),
+                None if scores is None else Jsonb(dict(scores)),
+            ),
+        )
+
+    async def decision(self, action_id: str) -> RecordedDecision | None:
+        row = await self._one(
+            "select approved, feedback, payload_hash from ops.decisions where approval_id = %s",
+            (UUID(action_id),),
+        )
+        return None if row is None else RecordedDecision(row[0], row[1], row[2])
+
+    async def settle(
+        self, action_id: str, state: ApprovalState, outcome: Mapping[str, Any] | None = None
+    ) -> None:
+        from psycopg.types.json import Jsonb
+
+        await self._run(
+            "update ops.approvals set state = %s, outcome = coalesce(%s, outcome)"
+            " where id = %s and state in ('waiting', 'resumed') and state <> %s",
+            (state, None if outcome is None else Jsonb(dict(outcome)), UUID(action_id), state),
+        )
+
+    async def record_write(
+        self, job: Job, action: PendingAction, outcome: ActionOutcome, *, approved: bool
+    ) -> None:
+        await self._run(
+            "insert into ops.tool_calls (run_id, approval_id, server, tool, mode,"
+            " idempotency_key, status, ref) select %s, %s, 'executor', %s, 'write', %s, %s, %s"
+            " where not exists (select 1 from ops.tool_calls where idempotency_key = %s)",
+            (
+                UUID(job.run_id),
+                UUID(action.id) if approved else None,
+                action.type,
+                action.id,
+                "ok" if outcome.status == "applied" else "already_applied",
+                outcome.ref,
+                action.id,
+            ),
+        )
+
+    async def add_post(
+        self, job: Job, action: PendingAction, outcome: ActionOutcome, *, by_hand: bool
+    ) -> None:
+        channel = str(action.params.get("channel") or "by hand")
+        link = outcome.ref if (outcome.ref or "").startswith("https://") else None
+        await self._run(
+            "insert into ops.posts (approval_id, channel, connector, external_id, url, jira_key,"
+            " posted_at) values (%s, %s, %s, %s, %s, %s, case when %s then null else now() end)"
+            " on conflict (approval_id) do nothing",
+            (
+                UUID(action.id),
+                channel,
+                "manual" if by_hand else str(action.params.get("connector") or "buffer"),
+                None if by_hand else outcome.ref,
+                link,
+                job.jira_key,
+                by_hand,
+            ),
+        )
+
+    async def add_digest(self, digest: Digest) -> None:
+        await self._run(
+            "insert into ops.digests (created_at, markdown, waiting, stopped)"
+            " values (%s, %s, %s, %s)",
+            (digest.created_at, digest.markdown[:100_000], digest.waiting, digest.stopped),
+        )
+
+    async def purge(self) -> int:
+        row = await self._one("select ops.purge()")
+        return int(row[0])
+
+    # ---- the orchestrator's queue (C6) --------------------------------------------------
+
+    async def find(self, key: str) -> str | None:
+        job_id = uuid5(JOB_NAMESPACE, key)
+        row = await self._one("select 1 from ops.jobs where id = %s", (job_id,))
+        return None if row is None else job_id.hex
+
+    async def enqueue(
+        self,
+        key: str,
+        agent: str,
+        goal: str,
+        inputs: Mapping[str, Any],
+        jira_key: str | None = None,
+    ) -> str:
+        """Queue one job. The id comes from `key`, so queueing it again adds nothing."""
+        from psycopg.types.json import Jsonb
+
+        job_id = uuid5(JOB_NAMESPACE, key)
+        await self._run(
+            "insert into ops.jobs (id, agent_id, goal, inputs, source, jira_key)"
+            " values (%s, %s, %s, %s, 'orchestrator', %s) on conflict (id) do nothing",
+            (job_id, agent, goal, Jsonb(dict(inputs)), jira_key),
+        )
+        return job_id.hex
+
+
+class AdminPostedLog:
+    """`PostedLog` for the digest: a draft is posted when /admin says so. Read only here."""
+
+    def __init__(self, url: str) -> None:
+        self.url = url
+
+    def mark(self, action_id: str) -> None:
+        raise PermissionError("mark it as posted in /admin")
+
+    def posted(self) -> set[str]:
+        import psycopg
+
+        with psycopg.connect(self.url, connect_timeout=10, prepare_threshold=None) as conn:
+            rows = conn.execute("select approval_id from ops.posts where posted_at is not null")
+            return {r[0].hex for r in rows}
+
+
+@asynccontextmanager
+async def open_store(url: str) -> AsyncIterator[PgOpsStore]:
+    try:
+        from psycopg_pool import AsyncConnectionPool
+    except ImportError as exc:
+        raise RuntimeError("the ops store needs the extra: uv sync --extra postgres") from exc
+    pool: Any = AsyncConnectionPool(
+        url,
+        min_size=1,
+        max_size=3,
+        open=False,
+        timeout=15,
+        check=AsyncConnectionPool.check_connection,
+        # No server-side prepared statements: they break behind a transaction pooler.
+        kwargs={"autocommit": True, "prepare_threshold": None, "connect_timeout": 10},
+    )
+    async with pool:
+        yield PgOpsStore(pool)
+
+
+class WorkerLock:
+    """One worker per database: a Postgres advisory lock held on a connection of its own.
+
+    Two workers would each resume the same run. A hosted deploy starts the new copy before
+    it stops the old one, so the new one waits here. `check()` raises once the connection,
+    and so the lock, is gone: the process must stop then, not carry on without it.
+    """
+
+    def __init__(self, url: str) -> None:
+        self.url = url
+        self._conn: Any = None
+
+    async def try_acquire(self) -> bool:
+        import psycopg
+
+        if self._conn is None or self._conn.closed:
+            self._conn = await psycopg.AsyncConnection.connect(
+                self.url, autocommit=True, connect_timeout=10, prepare_threshold=None
+            )
+        row = await (
+            await self._conn.execute("select pg_try_advisory_lock(%s)", (LOCK_KEY,))
+        ).fetchone()
+        return bool(row and row[0])
+
+    async def check(self) -> None:
+        import psycopg
+
+        try:
+            row = await (
+                await self._conn.execute(
+                    "select count(*) from pg_locks where locktype = 'advisory' and granted"
+                    " and pid = pg_backend_pid() and objid = %s",
+                    (LOCK_KEY,),
+                )
+            ).fetchone()
+        except psycopg.Error as exc:
+            raise LockLost("the worker's database lock is gone") from exc
+        if not row or row[0] < 1:
+            raise LockLost("the worker's database lock is gone")
+
+    async def release(self) -> None:
+        if self._conn is not None:
+            await self._conn.close()
+            self._conn = None
+
+
+class LockLost(RuntimeError):
+    """Another worker may be running: stop now."""

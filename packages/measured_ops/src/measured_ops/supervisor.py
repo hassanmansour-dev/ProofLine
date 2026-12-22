@@ -49,6 +49,7 @@ A rejection without feedback, or past the cap, ends the run with the decision re
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 from collections.abc import Awaitable, Callable, Hashable, Mapping, Sequence
@@ -309,7 +310,9 @@ def build_supervisor(
                 f"no agent named {task.agent!r} for task {task.id}; known agents: {sorted(graphs)}"
             )
         agent, graph = graphs[task.agent]
-        switch.check()  # KillSwitchEngaged: nothing runs, the run stays resumable
+        # KillSwitchEngaged: nothing runs, the run stays resumable. In a thread: the switch
+        # may be a row in the database (ADR-0024).
+        await asyncio.to_thread(switch.check)
         prior = state.get("usage") or []
         if run_budget is not None:
             try:
@@ -436,7 +439,7 @@ def build_supervisor(
             # The kill switch stops writes too, not only agent runs (ADR-0023). Not
             # retried: the run stops here with the decision saved, and the action runs
             # once after release. A "manual" outcome runs nothing, so it isn't stopped.
-            switch.check()
+            await asyncio.to_thread(switch.check)
         outcome = await execute_action(action, executors)
         return {"executed": [outcome]}
 

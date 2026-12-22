@@ -57,7 +57,13 @@ def _no_developer_runtime_config(monkeypatch: pytest.MonkeyPatch) -> None:
     """A shell that exports these (to run the inbox) must not change what tests do: no
     real Postgres logs, no real budget table, no real MCP servers. A test that needs one
     sets it itself."""
-    for name in ("MEASURED_OPS_LOGS_URL", "MEASURED_OPS_BUDGET_PATH", "MEASURED_OPS_TOOLS_CONFIG"):
+    for name in (
+        "MEASURED_OPS_LOGS_URL",
+        "MEASURED_OPS_BUDGET_PATH",
+        "MEASURED_OPS_TOOLS_CONFIG",
+        "MEASURED_OPS_DB_URL",
+        "MEASURED_OPS_APPROVAL_SURFACE",
+    ):
         monkeypatch.delenv(name, raising=False)
 
 

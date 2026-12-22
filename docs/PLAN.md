@@ -320,8 +320,9 @@ branch `c10/staging-jobs` (Hassan's go, 2026-11-23); nothing here waits on C9.
   digest reaches the phone (a channel is "message a real person": his decision)
 - [ ] Hassan: where the worker and inbox run (his machine or hosted), then the deploy
   (an approval-policy action), then 3 unattended days with digests arriving
-- [ ] After C6 (it creates tasks): a daily cap, and revisions moved from the inbox to the
-  worker (ADR-0019)
+- [x] Approvals in `/admin`, with a hosted worker that acts on them (ADR-0024; Hassan's
+  go, 2026-12-22): revisions run there, digests are shown in `/admin`
+- [ ] After C6 (it creates tasks): a daily cap
 
 **Done when:** it runs unattended for 3 days with digests arriving.
 
