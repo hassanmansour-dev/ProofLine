@@ -33,6 +33,8 @@ Put both in your local env file (never committed), plus where the runs are:
 | `MEASURED_OPS_JUDGE_LOG_PATH` | no | `.data/judge_log.jsonl` (ids, scores, decisions; no text) |
 | `MEASURED_OPS_POSTED_PATH` | no | `.data/posted.jsonl` (drafts you marked as posted) |
 | `MEASURED_OPS_TOOLS_CONFIG` | no | none: approved ticket moves and calendar blocks can't run (C5, ADR-0022) |
+| `MEASURED_OPS_POSTING_CONFIG` | no | none: no posts (ADR-0025); works with or without a tools config |
+| `MEASURED_OPS_POSTING_ATTEMPTS_PATH` | no | `~/.measured_ops/publish_attempts` (hashed keys and post ids, no text); in Postgres instead with `MEASURED_OPS_LOGS_URL` |
 | `MEASURED_OPS_LOGS_URL` | no | unset: the two JSONL files above; `postgresql://...` keeps both in Postgres (C10) |
 | `MEASURED_OPS_KILL_SWITCH_PATH` | no, absolute path | `~/.measured_ops/kill_switch`: while it exists no agent runs and no approved action is executed (C10) |
 | `MEASURED_OPS_INBOX_EXECUTE_TIMEOUT_S` | no | `120` (running approved actions after one decision) |
@@ -43,6 +45,12 @@ measured-ops-private), approving a ticket move or a calendar block runs it befor
 page answers. Check a config first: `uv run python -m measured_ops.tools check --config
 <path>` lists each server's tools and calls none of them. The config names the env vars
 that hold each server's credentials; it never holds them.
+
+With `MEASURED_OPS_POSTING_CONFIG` pointing at a posting config (the format is
+`config/posting.demo.toml` in the package), `proofline propose --topic "..." --channel <alias>`
+proposes a post. On a manual channel, approving it sends nothing and you paste the text. On a
+Buffer channel, approving it publishes it. If the page says an earlier try may have gone out,
+look at the channel first: the message has the command that allows another try.
 
 Stop everything with `uv run python -m measured_ops.worker kill --reason "..."` and resume
 with `... worker release`; `... worker status` shows the switch, the budget and where the

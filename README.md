@@ -18,12 +18,13 @@ person. The content pipeline is its first agent.
 ## Status: what works today
 
 Everything in this table is in `main` and covered by the fast test suite (no keys,
-no network). Nothing here publishes, deploys, spends or messages anyone.
+no network). With the demo config nothing publishes, deploys, spends or messages anyone.
 
 | Piece | Where | State |
 |---|---|---|
 | Content pipeline with a critic loop | `packages/proofline` (`graph.py`, `routing.py`) | Works: plan → research → write → critique → revise or finalize |
-| Content agent | `proofline/agent.py` | Works: one topic becomes one `approve_draft` action (LinkedIn post, 1-minute clip script, lesson outline). It never publishes |
+| Content agent | `proofline/agent.py` | Works: one topic becomes one `approve_draft` action (LinkedIn post, 1-minute clip script, lesson outline), or one `publish_post` for a named channel. It publishes nothing itself |
+| Posting | `measured_ops/posting/` | Works on demo config and fakes: nine pre-publish checks, one approval per post, never sent twice. Channels are manual by default; the Buffer connector is off and has never run against the real service ([ADR-0025](docs/adr/0025-publish-post-and-pre-publish-checks.md)) |
 | Supervisor and approval gate | `measured_ops/supervisor.py` | Works: `call_agent → evaluate → triage → gate`, paused with `interrupt()`, resumed from a checkpoint (SQLite or Postgres) |
 | Eval/guard node | `measured_evals/checks.py`, run by the supervisor | Works: deterministic quality, prompt-injection and PII checks (guard-v0). No model |
 | Approval inbox, phone-sized | `measured_ops/inbox/` | Works: sign-in, list, preview with checks and cost, approve or reject with feedback, Ready to paste |
@@ -182,7 +183,7 @@ Configuration comes from environment variables (see [`.env.example`](.env.exampl
 |---|---|---|
 | `ANTHROPIC_API_KEY` | — | Required for real runs |
 | `PROOFLINE_LLM_PROVIDER` | `anthropic` | Model provider (adapters live in `llm.py`) |
-| `PROOFLINE_PLANNER_MODEL`, `_WRITER_MODEL`, … | Haiku / Sonnet | Model per node role |
+| `PROOFLINE_PLANNER_MODEL`, `_WRITER_MODEL`, … | Haiku / Sonnet / Fable | Model per node role |
 | `PROOFLINE_BRAND_NAME` | `Build Clearly` | Brand the scripts are written for |
 | `PROOFLINE_MAX_WORDS` | `140` | Word limit for the script (about 56 s spoken) |
 | `PROOFLINE_RESEARCHER` | `stub` | `stub` = fixed notes, no network; `web` = Tavily search (needs `TAVILY_API_KEY`) |

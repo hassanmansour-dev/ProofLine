@@ -335,6 +335,24 @@ week of phone review → enable. Never two new agents at once. Order:
 2. **Proofline build agent + Measured Index agent** (GROW-77)
 3. **Admin agent** (GROW-79)
 
+### Posting flow: `publish_post` and the nine pre-publish checks (ADR-0025)
+
+Outside the current step, with Hassan's explicit go (2026-12-22). It replaces the earlier
+"no automatic posting" rule only for this new type, and only after his approval;
+`approve_draft` still never gets an executor. Built on branch `ops/posting`.
+
+- [x] `publish_post` action: approval always, no policy table can make it "auto"; the
+  preview holds everything that would be sent; one action per channel
+- [x] Nine pre-publish checks on a posting config (demo config public, the real one private),
+  run for the approval page and again right before publishing; any hold refuses
+- [x] Publish once: look first, record each attempt, never send again when unsure
+- [x] Manual connector (the default) and a Buffer connector, off by default
+- [x] Content agent: with a `channel`, one plain-text post, sources in the first comment
+- [ ] Hassan: the private posting config (channels, approved figures, title, episodes)
+- [ ] Before turning Buffer on: one supervised post on a test channel, to settle what
+  ADR-0025 lists as not confirmed
+- [ ] The approval page stores and shows the checks (the database bridge, its own ADR)
+
 ### Evals and hardening
 
 - **Content agent v1** (GROW-9) · waits on C9: parallel researchers, independent

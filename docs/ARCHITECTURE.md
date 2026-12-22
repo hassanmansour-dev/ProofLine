@@ -5,7 +5,7 @@ ADR-0014); **supervisor and approval gate built** (C2, ADR-0016); **approval inb
 built** (C4, ADR-0017); **eval/guard node built** (C7, ADR-0018); **content agent and
 same-thread revisions built** (C8, ADR-0019); **MCP tools and the execute node built**
 (C5, ADR-0022); **kill switch, per-run budget, digests and Postgres logs built** (C10 parts,
-ADR-0023). Sections 3–11
+ADR-0023, ADR-0025). Sections 3–11
 describe the content pipeline, which becomes the Measured Ops content agent
 (ADR-0013). Section 13 describes Measured Ops itself: the contract, the agent
 interface, the approval policy, the supervisor, its eval node, its gate, the tools and
@@ -447,6 +447,35 @@ number fails closed (END, logged).
   proposes a move, the run pauses in another process, approval applies it (and a
   rejection doesn't; "auto" applies without pausing), on SQLite and Postgres.
 
+**Posting** (`posting/`, `checks.py`, ADR-0025). Agents propose; one approval publishes one
+post on one channel.
+- `publish_post` (`tools/specs.py`, `PublishParams`): `channel` alias, `connector` ("manual" |
+  "buffer"), `text` (≤ 3,000, sent as is), `first_comment` (≤ 1,250), `language` ("en" | "fr"),
+  `kind` ("post" | "episode" | "book"), `episode`. The preview holds all of it; the target is
+  `post:<alias>`; the key is channel + text. `ToolScope.posting_channels` (alias → connector)
+  must match both. A policy table that says "auto" for it doesn't load (`policy.NEVER_AUTO`).
+- `facts.py`: `PostingFacts` from TOML (`load_posting_facts(path)`; the bundled demo when no
+  path; `MEASURED_OPS_POSTING_CONFIG`, or `[posting] config` in the tools config): channels,
+  approved figures with their source, the author's title and banned titles, the book price
+  flag, episodes, limits, and `[buffer]` (off by default; env var names, never values).
+- `checks.py`: `check_post(params, facts, links) -> list[PostCheck]`, nine checks in a fixed
+  order, `{id, level: ok|warn|hold, note}`: `email_footer`, `statistic`, `title`, `link`,
+  `book_price`, `episode`, `length`, `hashtags`, `french`. Pure but for `link`, which goes
+  through the `LinkChecker` port; `HttpLinkChecker` takes https names only, refuses any
+  non-public address, connects to the address it checked and re-checks each redirect.
+- `measured_ops/checks.py`: `ActionChecks` (an async callable, `PendingAction` → list of
+  dicts) and `build_action_checks(facts, links)`, for whatever shows the waiting action.
+- `executor.py`: `PublishExecutor` runs the nine checks again (any hold raises
+  `PostHeldError`), then looks for the post before publishing it. `attempts.py` records each
+  attempt before it is sent (Postgres with `MEASURED_OPS_LOGS_URL`, else files). An attempt
+  that may have gone out and can't be found raises `PublishUncertainError` and is never sent
+  again until `python -m measured_ops.posting forget KEY`.
+- `publishers.py`: the `Publisher` port (`find`, `publish`), `MetricsReader`, and
+  `ManualPublisher`, which sends nothing (`Execution.status` "manual"). `buffer.py`:
+  `BufferPublisher` over Buffer's GraphQL API, never run against the real one yet.
+- e2e (`tests/test_posting_e2e.py`): pause in another process, approve, published once;
+  rejection, a hold, a crash after publishing and a lost answer, on SQLite and Postgres.
+
 **Staging pieces** (C10, ADR-0023).
 - Kill switch (`killswitch.py`): a file (`MEASURED_OPS_KILL_SWITCH_PATH`, absolute;
   default `~/.measured_ops/kill_switch`, the same from every working directory).
@@ -568,7 +597,11 @@ bad inputs give a failed `AgentResult` with the reason), runs the pipeline graph
 `approve_draft` action, target `manual paste: linkedin`, whose preview is
 `render.approve_draft_preview`: the LinkedIn post, the clip script (citation marks
 removed, estimated length) and the lesson outline from the planner's outline. Approving
-it only moves it to `ready`: no executor is ever registered for `approve_draft`. The
+it only moves it to `ready`: no executor is ever registered for `approve_draft`. With
+`channel` in the inputs (and optional `language`, `kind`, `episode`) it proposes one
+`publish_post` instead (ADR-0025): `render.post_text` (plain text, no Markdown or citation
+marks) and `render.sources_comment` as the first comment. `ContentAgent(deps, judge_log,
+channels=...)` is given the alias → connector map; `proofline propose --channel` uses it. The
 critic's score stays inside the agent (in the summary), never `eval_scores`.
 
 ## 14. Docs
