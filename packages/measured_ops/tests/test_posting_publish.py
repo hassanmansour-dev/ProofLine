@@ -438,7 +438,7 @@ def test_the_key_alone_lists_the_channels() -> None:
         body = json.loads(request.content)
         if "organizations" in body["query"]:
             return _data(account={"organizations": [{"id": "org-1"}]})
-        assert body["variables"] == {"input": {"organizationId": "org-1"}}
+        assert 'channels(input: { organizationId: "org-1" })' in body["query"]
         return _data(channels=[{"id": "chan-1", "name": "Demo", "service": "linkedin"}])
 
     env = {"BUFFER_API_KEY": SECRET}

@@ -77,7 +77,6 @@ POSTS = f"""query Posts($input: PostsInput!, $after: String) {{
   }}
 }}"""
 ORGANIZATIONS = "query { account { organizations { id } } }"
-CHANNELS = "query Channels($input: ChannelsInput!) { channels(input: $input) { id name service } }"
 _ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 
 
@@ -276,10 +275,10 @@ def buffer_channels(
     found = []
     with httpx.Client(transport=transport, timeout=20.0) as client:
 
-        def ask(query: str, variables: Mapping[str, Any]) -> dict[str, Any]:
+        def ask(query: str) -> dict[str, Any]:
             response = client.post(
                 URL,
-                json={"query": query, "variables": variables},
+                json={"query": query},
                 headers={"Authorization": f"Bearer {key}"},
             )
             body = _json(response)
@@ -289,8 +288,11 @@ def buffer_channels(
             data: dict[str, Any] = body["data"]
             return data
 
-        for organization in ask(ORGANIZATIONS, {})["account"]["organizations"]:
-            channels = ask(CHANNELS, {"input": {"organizationId": organization["id"]}})["channels"]
+        for organization in ask(ORGANIZATIONS)["account"]["organizations"]:
+            wanted = json.dumps(str(organization["id"]))
+            channels = ask(
+                f"query {{ channels(input: {{ organizationId: {wanted} }}) {{ id name service }} }}"
+            )["channels"]
             found += [
                 f"organization {organization['id']}, channel {c['id']}: {c['service']}, {c['name']}"
                 for c in channels
