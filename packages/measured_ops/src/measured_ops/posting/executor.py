@@ -90,7 +90,9 @@ class PublishExecutor:
                 f"`python -m measured_ops.posting forget {key}`, then retry"
             )
         try:
-            ref = await publisher.publish(key, p.channel, p.text, p.first_comment, video_url)
+            ref = await publisher.publish(
+                key, p.channel, p.text, p.first_comment, video_url, p.title
+            )
         except (PublishRejectedError, PublishNotSentError):
             await asyncio.to_thread(self.attempts.clear, key)
             raise

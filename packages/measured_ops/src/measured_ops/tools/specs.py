@@ -307,12 +307,19 @@ class PublishParams(_Params):
     kind: Literal["post", "episode", "book"] = "post"
     episode: int | None = Field(default=None, ge=1, le=10_000)
     video: PostVideo | None = None
+    title: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=100,
+        pattern=r"^[^\r\n<>]+$",
+        description="The video's title, for a platform that shows one (YouTube).",
+    )
 
     @model_validator(mode="after")
     def _publishable(self) -> Self:
         if (self.kind == "episode") != (self.episode is not None):
             raise ValueError("an episode post has an episode number, and no other post does")
-        if _unseen(self.text) or _unseen(self.first_comment or ""):
+        if any(_unseen(t or "") for t in (self.text, self.first_comment, self.title)):
             raise ValueError("control, zero-width or text-direction characters can't be reviewed")
         return self
 
@@ -346,6 +353,7 @@ class PublishPostSpec(ActionSpec[PublishParams]):
                 if params.video
                 else []
             ),
+            *([f"- Title: {params.title}"] if params.title else []),
             "",
             "## Text",
             "",

@@ -9,7 +9,7 @@ executor once Hassan approves it. The agent is given the channels and their conn
 reads no config itself.
 
 With `text` as well, the words are his: they are proposed exactly as given and no model runs.
-`video` goes with either: the post's one uploaded video.
+`video` goes with either: the post's one uploaded video, and `title` its title on YouTube.
 
 Without a channel: one action per topic, `approve_draft`, whose preview holds the LinkedIn post, the
 1-minute clip script and the lesson outline (`render.approve_draft_preview`). It
@@ -84,7 +84,9 @@ def _post_settings(task: Task, channels: Mapping[str, str]) -> dict[str, Any] | 
     if channel not in channels:
         raise ValueError(f"task input 'channel' is not a configured channel: {channel!r}")
     optional = {
-        k: task.inputs[k] for k in ("language", "kind", "episode", "video") if k in task.inputs
+        k: task.inputs[k]
+        for k in ("language", "kind", "episode", "video", "title")
+        if k in task.inputs
     }
     try:
         params = PublishParams.model_validate(
