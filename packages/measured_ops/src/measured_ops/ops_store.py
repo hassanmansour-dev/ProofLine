@@ -115,6 +115,24 @@ class TicketRow:
 
 
 @dataclass(frozen=True)
+class VideoAsk:
+    """A video he asked for in /admin, and where it is."""
+
+    id: str
+    topic: str
+    caption: str | None  # None: it comes with the script
+    title: str | None
+    channels: tuple[str, ...]
+    post_at: datetime | None
+    state: str
+    jira_key: str | None
+    script_caption: str | None
+    script_seen: str | None
+    feedback: str | None
+    note: str | None
+
+
+@dataclass(frozen=True)
 class UntoldPost:
     id: str
     jira_key: str
@@ -482,6 +500,35 @@ class PgOpsStore:
         """His switch in /admin: off, no ticket is read. What is queued already goes on."""
         row = await self._one("select jira_on from ops.controls where id")
         return row is not None and row[0]
+
+    async def video_asks(self) -> list[VideoAsk]:
+        """The videos he asked for that still need a step. None where the table isn't there."""
+        import psycopg
+
+        try:
+            rows = await self._all(
+                "select id::text, topic, caption, title, channels, post_at, state, jira_key,"
+                " script_caption, script_seen, feedback, note from ops.video_asks"
+                " where state not in ('script', 'made', 'stopped') order by created_at"
+            )
+        except (psycopg.errors.UndefinedTable, psycopg.errors.InsufficientPrivilege):
+            return []
+        return [VideoAsk(r[0], r[1], r[2], r[3], tuple(r[4]), *r[5:]) for r in rows]
+
+    async def move_video(self, ask: VideoAsk, state: str, **changed: str | None) -> bool:
+        """One step along. False: it was moved meanwhile, by him or by another pass. What may
+        follow what is the database's rule, not this method's."""
+        allowed = {"jira_key", "script", "script_caption", "script_seen", "note"}
+        if unknown := set(changed) - allowed:
+            raise ValueError(f"not the worker's to write: {sorted(unknown)}")
+        names = ["state", *changed]
+        sets = ", ".join(f"{n} = %s" for n in names)  # names are from the set above
+        async with self._pool.connection() as conn:
+            cur = await conn.execute(
+                f"update ops.video_asks set {sets} where id = %s and state = %s",
+                (state, *changed.values(), ask.id, ask.state),
+            )
+            return bool(cur.rowcount == 1)
 
     async def show_tickets(self, tickets: Sequence[TicketRow]) -> None:
         """What /admin says about each ticket. The ones no longer listed go."""

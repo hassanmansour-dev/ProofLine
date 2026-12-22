@@ -7,6 +7,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -25,7 +26,7 @@ from worker_fakes import approval_policy
 
 from conftest import PG_ENV
 from measured_ops.intake import Intake, IntakeConfig, intake_from_env
-from measured_ops.intake.clients import Drive, Jira, Storage
+from measured_ops.intake.clients import Drive, Jira, Storage, as_doc
 from measured_ops.intake.ticket import TicketProblem, plain_text, read_ticket
 from measured_ops.ops_store import AgentRow, open_store
 from measured_ops.posting import PublishExecutor, PublishNotSentError
@@ -166,6 +167,14 @@ class World:
         self.stored: dict[str, tuple[bytes, str]] = {}  # path → bytes, created_at
         self.jira_status = 200
         self.downloads = 0
+        self.said: list[dict[str, Any]] = []  # every comment, oldest first
+        self.opened = 0
+
+    def say(self, key: str, body: Any) -> str:
+        """A comment on a ticket, by anyone. `body` is text or a tree."""
+        tree = as_doc(body) if isinstance(body, str) else body
+        self.said.append({"id": str(100 + len(self.said)), "key": key, "body": tree})
+        return str(self.said[-1]["id"])
 
     def ticket(self, key: str, *lines: str) -> None:
         self.issues = [i for i in self.issues if i["key"] != key]
@@ -183,12 +192,34 @@ class World:
             if self.jira_status != 200:
                 return httpx.Response(self.jira_status)
             if path.endswith("/comment"):
-                [para] = json.loads(request.content)["body"]["content"]
-                said = "".join(n["text"] for n in para["content"])
-                self.comments.append((path.split("/")[-2], said))
+                key = path.split("/")[-2]
+                if request.method == "GET":
+                    mine = [c for c in reversed(self.said) if c["key"] == key]
+                    return httpx.Response(200, json={"comments": mine})
+                body = json.loads(request.content)["body"]
+                self.comments.append((key, plain_text(body).replace("\n\n", " ")))
+                self.say(key, body)
                 return httpx.Response(201, json={"id": "1"})
-            assert 'labels = "post"' in request.url.params["jql"]
-            return httpx.Response(200, json={"issues": self.issues})
+            if path.endswith("/issue"):
+                fields = json.loads(request.content)["fields"]
+                assert fields["project"] == {"key": "DEMO"}
+                assert fields["issuetype"]["name"]
+                key = f"DEMO-{50 + len(self.issues)}"
+                self.issues.append({"key": key, "fields": fields})
+                self.opened += 1
+                return httpx.Response(201, json={"key": key})
+            if request.method == "PUT":
+                issue = next(i for i in self.issues if i["key"] == path.split("/")[-1])
+                change = json.loads(request.content)
+                issue["fields"].update(change.get("fields", {}))
+                for label in change.get("update", {}).get("labels", []):
+                    have = set(issue["fields"].setdefault("labels", []))
+                    have = have | {label["add"]} if "add" in label else have - {label["remove"]}
+                    issue["fields"]["labels"] = sorted(have)
+                return httpx.Response(204)
+            [label] = re.findall(r'labels = "([^"]+)"', request.url.params["jql"])
+            found = [i for i in self.issues if label in i["fields"].get("labels", ["post"])]
+            return httpx.Response(200, json={"issues": found})
         if host == "oauth2.googleapis.com":
             return httpx.Response(200, json={"access_token": "g"})
         if host == "www.googleapis.com":
@@ -359,6 +390,132 @@ async def test_jira_being_down_changes_nothing(desk: Desk) -> None:
     before = await desk.run()
     desk.world.jira_status = 503
     assert await desk.run() == before
+
+
+# ---- a video he asked for ---------------------------------------------------------------
+
+
+def ask(desk: Desk, *channels: str, caption: str | None = None, at: datetime | None = None) -> str:
+    said = desk.db.rpc(
+        "ops_video_ask(%s, %s, %s, %s, %s)",
+        "Why one good\nanswer proves nothing",
+        list(channels),
+        caption,
+        None,
+        at,
+    )
+    assert said == "recorded"
+    [[found]] = desk.db.sql("select id::text from ops.video_asks order by created_at desc limit 1")
+    return str(found)
+
+
+def video_ask(desk: Desk, ask_id: str) -> Any:
+    cols = "state, jira_key, script, script_caption, script_seen, note"
+    [row] = desk.db.sql(f"select {cols} from ops.video_asks where id = %s", ask_id)
+    return row
+
+
+def answer(desk: Desk, ask_id: str, verdict: str, seen: str | None, feedback: str | None) -> Any:
+    return desk.db.rpc("ops_video_decide(%s, %s, %s, %s)", ask_id, verdict, seen, feedback)
+
+
+async def test_a_video_he_asks_for_gets_a_ticket_then_a_script_then_his_yes(desk: Desk) -> None:
+    desk.now = datetime.now(UTC)  # the database checks his time against its own clock
+    due = (desk.now + timedelta(days=3)).replace(second=0, microsecond=0)
+    one = ask(desk, "linkedin_personal", "tiktok", at=due)
+    assert await desk.run(2) == []  # no label "post" yet: the intake does not read it
+    [issue] = desk.world.issues
+    assert desk.world.opened == 1
+    assert issue["fields"]["summary"] == "Video: Why one good answer proves nothing"
+    assert issue["fields"]["labels"] == ["video-ask", f"ask-{one}"]
+    described = plain_text(issue["fields"]["description"])
+    assert "Video: make it" in described
+    assert "About: Why one good answer proves nothing" in described
+    assert video_ask(desk, one)[:2] == ("writing", issue["key"])
+
+    desk.world.say(issue["key"], "A note that is no script.")
+    desk.world.say(issue["key"], "SCRIPT\nN: A line.\n\nG: Another.\nCAPTION\nThe words.\n#tag")
+    await desk.run()
+    assert video_ask(desk, one) == (
+        "script", issue["key"], "N: A line.\n\nG: Another.", "The words.\n#tag", "101", None
+    )  # fmt: skip
+    assert answer(desk, one, "changes", "101", "Shorter.") == "recorded"
+    await desk.run(2)
+    assert desk.world.comments == [(issue["key"], "Changes asked for: Shorter.")]
+    assert video_ask(desk, one)[0] == "writing"  # the old script is not shown again
+
+    newer = desk.world.say(issue["key"], "Script:\nN: Short.\nCaption:\nFewer words.")
+    await desk.run()
+    assert video_ask(desk, one)[2:5] == ("N: Short.", "Fewer words.", newer)
+    assert "post" not in issue["fields"]["labels"]
+    assert desk.jobs() == []
+    assert answer(desk, one, "approve", newer, None) == "recorded"
+    rows = await desk.run()
+    assert "post" in issue["fields"]["labels"]
+    ticket = read_ticket(issue["key"], "S", issue["fields"]["description"], PLATFORMS, ZONE)
+    assert (ticket.text, ticket.video.kind, ticket.post_at) == ("Fewer words.", "make", due)
+    assert ticket.channels == ("linkedin_personal", "tiktok")
+    assert ticket.title == "Why one good answer proves nothing"
+    assert rows[0][:2] == (issue["key"], "waiting")
+    assert video_ask(desk, one)[0] == "making"
+
+    desk.world.video(f"{issue['key']}.mp4")
+    await desk.run(2)
+    assert video_ask(desk, one)[0] == "made"
+    assert [j[0]["channel"] for j in desk.jobs()] == ["linkedin_personal", "tiktok"]
+    assert {j[0]["text"] for j in desk.jobs()} == {"Fewer words."}
+
+
+async def test_his_own_caption_is_the_one_posted_and_a_stop_closes_the_ticket(desk: Desk) -> None:
+    one = ask(desk, "tiktok", caption="My words.")
+    await desk.run()
+    [issue] = desk.world.issues
+    seen = desk.world.say(issue["key"], "SCRIPT\nN: A line.")
+    await desk.run()
+    assert video_ask(desk, one)[2:5] == ("N: A line.", None, seen)
+    assert answer(desk, one, "approve", seen, None) == "recorded"
+    await desk.run()
+    assert plain_text(issue["fields"]["description"]).endswith("Caption:\n\nMy words.")
+    assert answer(desk, one, "stop", None, None) == "recorded"
+    await desk.run(2)
+    assert issue["fields"]["labels"] == [f"ask-{one}"]
+    assert desk.world.comments[-1][1].startswith("Stopped.")
+    assert len(desk.world.comments) == 1
+    assert video_ask(desk, one)[0] == "stopped"
+
+    two = ask(desk, "tiktok")  # stopped before it had a ticket: nothing is opened
+    assert answer(desk, two, "stop", None, None) == "recorded"
+    await desk.run()
+    assert desk.world.opened == 1
+    assert video_ask(desk, two)[:2] == ("stopped", None)
+
+
+async def test_a_script_that_cannot_be_shown_is_said_and_nothing_moves_by_itself(
+    desk: Desk,
+) -> None:
+    one = ask(desk, "tiktok")
+    await desk.run()
+    [issue] = desk.world.issues
+    desk.world.say(issue["key"], "SCRIPT\nN: A line with no caption under it.")
+    await desk.run()
+    assert video_ask(desk, one)[0] == "writing"
+    assert "without a caption" in video_ask(desk, one)[5]
+    desk.world.jira_status = 503
+    await desk.run()
+    assert "Jira answered HTTP 503" in video_ask(desk, one)[5]
+    desk.world.jira_status = 200
+    # A ticket opened by a pass that then lost the database is found, not opened again.
+    desk.db.sql("update ops.video_asks set state = 'asked', jira_key = null")
+    await desk.run()
+    assert desk.world.opened == 1
+    assert video_ask(desk, one)[:2] == ("writing", issue["key"])
+    # The worker's login cannot say yes for him.
+    async with open_store(desk.db.worker_url) as store:
+        [found] = await store.video_asks()
+        with pytest.raises(Exception, match="cannot move a video"):
+            await store.move_video(found, "making")
+        with pytest.raises(ValueError, match="not the worker's"):
+            await store.move_video(found, "writing", feedback="x")
 
 
 def _posted(desk: Desk, *, video: str | None, connector: str = "buffer") -> None:

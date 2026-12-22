@@ -50,6 +50,33 @@ class _Http:
         except ValueError:
             raise ToolError(f"{self.name} gave an unexpected answer") from None
 
+    async def _ok(self, method: str, url: str, **kwargs: Any) -> None:
+        """A call whose answer has no body worth reading."""
+        answer = await self._send(method, url, **kwargs)
+        if answer.status_code >= 400:
+            raise ToolError(f"{self.name} refused (HTTP {answer.status_code})")
+
+
+@dataclass(frozen=True)
+class RawComment:
+    id: str
+    body: Mapping[str, Any] | None
+
+
+def as_doc(text: str) -> dict[str, Any]:
+    """Plain text as Jira keeps it: a blank line starts a paragraph, a line break stays one."""
+    paragraphs = []
+    for block in text.split("\n\n"):
+        words: list[dict[str, Any]] = []
+        for line in block.split("\n"):
+            if words:
+                words.append({"type": "hardBreak"})
+            if line:
+                words.append({"type": "text", "text": line})
+        if words:
+            paragraphs.append({"type": "paragraph", "content": words})
+    return {"type": "doc", "version": 1, "content": paragraphs}
+
 
 @dataclass(frozen=True)
 class RawTicket:
@@ -90,6 +117,70 @@ class Jira(_Http):
         except (KeyError, TypeError, AttributeError):
             raise ToolError("Jira gave an unexpected answer") from None
         return [t for t in found if t.key.startswith(f"{self._project}-")]
+
+    # ---- a video he asked for: its ticket, the script written on it, his answer ----------
+
+    async def find(self, label: str) -> str | None:
+        """The key of this project's ticket with the label, if there is one."""
+        params = {
+            "jql": f'project = "{self._project}" AND labels = "{label}"',
+            "fields": "summary",
+            "maxResults": "1",
+        }
+        url = f"{self._site}/rest/api/3/search/jql"
+        body = await self._json("GET", url, params=params, auth=self._auth)
+        try:
+            keys = [str(i["key"]) for i in body["issues"]]
+        except (KeyError, TypeError):
+            raise ToolError("Jira gave an unexpected answer") from None
+        return next((k for k in keys if k.startswith(f"{self._project}-")), None)
+
+    async def create(self, kind: str, summary: str, text: str, labels: list[str]) -> str:
+        fields = {
+            "project": {"key": self._project},
+            "issuetype": {"name": kind},
+            "summary": summary,
+            "description": as_doc(text),
+            "labels": labels,
+        }
+        url = f"{self._site}/rest/api/3/issue"
+        body = await self._json("POST", url, json={"fields": fields}, auth=self._auth)
+        key = body.get("key") if isinstance(body, dict) else None
+        if not isinstance(key, str) or not key.startswith(f"{self._project}-"):
+            raise ToolError("Jira gave an unexpected answer")
+        return key
+
+    async def comments(self, key: str) -> list[RawComment]:
+        """The newest hundred, newest first."""
+        url = f"{self._site}/rest/api/3/issue/{quote(key)}/comment"
+        params = {"orderBy": "-created", "maxResults": "100"}
+        body = await self._json("GET", url, params=params, auth=self._auth)
+        try:
+            return [RawComment(str(c["id"]), c.get("body")) for c in body["comments"]]
+        except (KeyError, TypeError, AttributeError):
+            raise ToolError("Jira gave an unexpected answer") from None
+
+    async def say(self, key: str, text: str) -> None:
+        url = f"{self._site}/rest/api/3/issue/{quote(key)}/comment"
+        await self._json("POST", url, json={"body": as_doc(text)}, auth=self._auth)
+
+    async def edit(
+        self,
+        key: str,
+        *,
+        text: str | None = None,
+        add: tuple[str, ...] = (),
+        remove: tuple[str, ...] = (),
+    ) -> None:
+        """A new description, labels added and removed. Doing it twice changes nothing."""
+        body: dict[str, Any] = {}
+        if text is not None:
+            body["fields"] = {"description": as_doc(text)}
+        if add or remove:
+            labels = [{"add": x} for x in add] + [{"remove": x} for x in remove]
+            body["update"] = {"labels": labels}
+        url = f"{self._site}/rest/api/3/issue/{quote(key)}"
+        await self._ok("PUT", url, json=body, auth=self._auth)
 
     async def comment(self, key: str, text: str, link: str | None) -> None:
         words: list[dict[str, Any]] = [{"type": "text", "text": text}]
