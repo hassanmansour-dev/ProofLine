@@ -71,6 +71,7 @@ async def test_from_a_typed_job_to_a_post_he_marked_as_posted(
         "MEASURED_OPS_APPROVAL_SURFACE": "admin",
         "MEASURED_OPS_DB_URL": db.worker_url,
         "MEASURED_OPS_LOGS_URL": db.worker_url,
+        "MEASURED_OPS_POLICY_PATH": str(CONFIG / "approval_policy.demo.toml"),
         "MEASURED_OPS_BUDGET_PATH": str(CONFIG / "budget.demo.toml"),
         "MEASURED_OPS_POSTING_CONFIG": str(CONFIG / "posting.demo.toml"),
     }.items():

@@ -31,7 +31,7 @@ from zoneinfo import ZoneInfo
 from measured_evals.budget import Budget
 from measured_evals.cost import Prices
 from measured_ops.agent import Agent
-from measured_ops.bridge import Bridge, no_checks
+from measured_ops.bridge import Bridge, no_checks, where
 from measured_ops.budget import budget_from_env
 from measured_ops.checkpoint import open_checkpointer
 from measured_ops.checks import ActionChecks
@@ -91,10 +91,16 @@ class WorkerSettings:
                 raise WorkerConfigError(
                     "MEASURED_OPS_BUDGET_PATH is not set: no agent runs here without a cap"
                 )
+            policy_path = env_path("MEASURED_OPS_POLICY_PATH")
+            if policy_path is None:
+                raise WorkerConfigError(
+                    "MEASURED_OPS_POLICY_PATH is not set: the demo policy lets some writes run"
+                    " without asking"
+                )
             return cls(
                 db_url=db_url_from_env(),
                 budget=budget,
-                policy=load_policy(env_path("MEASURED_OPS_POLICY_PATH")),
+                policy=load_policy(policy_path),
                 prices=load_model_prices(env_path("MEASURED_OPS_PRICES_PATH")),
                 times=tuple(parse_times(DEFAULT_TIMES)),
                 tz=ZoneInfo(DEFAULT_TZ),
@@ -245,14 +251,17 @@ async def _loop(
 
 async def queue_weekly_plan(store: PgOpsStore, now: datetime, tz: ZoneInfo) -> str | None:
     """On a Sunday, one job that plans the week starting tomorrow. Keyed by that week, so the
-    evening run and a restart add nothing."""
+    evening run and a restart add nothing, unless the morning's failed: it gets one more."""
     tomorrow = (now.astimezone(tz) + timedelta(days=1)).date()
     if tomorrow.isoweekday() != 1:
         return None
     year, week, _ = tomorrow.isocalendar()
     name = f"{year}-W{week:02d}"
+    key = f"weekly-plan/{name}"
+    if await store.failed(key):
+        key += "/again"
     return await store.enqueue(
-        f"weekly-plan/{name}",
+        key,
         ORCHESTRATOR,
         "Plan the week.",
         {"week": name},
@@ -274,8 +283,8 @@ async def _scheduled(name: str, job: Awaitable[Any]) -> None:
     """One failed digest must not stop approvals; the next one may work."""
     try:
         await job
-    except Exception:
-        log.exception("worker: %s failed; next one at the next scheduled time", name)
+    except Exception as exc:
+        log.error("worker: %s failed (%s); next one at its next time", name, where(exc))
 
 
 async def _wait(stop: asyncio.Event, seconds: float) -> bool:

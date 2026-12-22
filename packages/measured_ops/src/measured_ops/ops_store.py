@@ -117,6 +117,8 @@ class OpsStore(Protocol):
 
     async def update_run(self, job: Job, update: RunUpdate) -> None: ...
 
+    async def give_up(self, job: Job, error: str) -> None: ...
+
     async def approval_exists(self, action_id: str) -> bool: ...
 
     async def add_approval(
@@ -274,7 +276,7 @@ class PgOpsStore:
                     update.tokens,
                     update.cost_usd,
                     update.error,
-                    update.status == "running",
+                    update.status in ("running", "stopped"),  # no progress: the count stays
                     update.finished,
                     UUID(job.run_id),
                 ),
@@ -283,6 +285,26 @@ class PgOpsStore:
                 "update ops.jobs set state = %s, updated_at = now()"
                 " where id = %s and state is distinct from %s",
                 (job_state, UUID(job.id), job_state),
+            )
+
+    async def give_up(self, job: Job, error: str) -> None:
+        """End a run whose state can't be read. What it spent so far stays in its row, and
+        nothing of it keeps waiting for him."""
+        run_id = UUID(job.run_id)
+        async with self._pool.connection() as conn, conn.transaction():
+            await conn.execute(
+                "update ops.runs set status = 'failed', error = %s, finished_at = now()"
+                " where id = %s",
+                (error, run_id),
+            )
+            await conn.execute(
+                "update ops.approvals set state = case state when 'waiting' then 'withdrawn'"
+                " else 'failed' end where run_id = %s and state in ('waiting', 'resumed')",
+                (run_id,),
+            )
+            await conn.execute(
+                "update ops.jobs set state = 'failed', updated_at = now() where id = %s",
+                (UUID(job.id),),
             )
 
     async def approval_exists(self, action_id: str) -> bool:
@@ -383,7 +405,13 @@ class PgOpsStore:
         )
 
     async def purge(self) -> int:
+        """Finished work past its retention, then the graph's checkpoints of those runs."""
         row = await self._one("select ops.purge()")
+        for table in ("checkpoint_writes", "checkpoint_blobs", "checkpoints"):
+            await self._run(
+                f"delete from ops_graph.{table} c where c.thread_id like 'ops-%%'"
+                " and not exists (select 1 from ops.runs r where r.thread_id = c.thread_id)",
+            )
         return int(row[0])
 
     # ---- the orchestrator's queue (C6) --------------------------------------------------
@@ -392,6 +420,13 @@ class PgOpsStore:
         job_id = uuid5(JOB_NAMESPACE, key)
         row = await self._one("select 1 from ops.jobs where id = %s", (job_id,))
         return None if row is None else job_id.hex
+
+    async def failed(self, key: str) -> bool:
+        row = await self._one(
+            "select 1 from ops.jobs where id = %s and state = 'failed'",
+            (uuid5(JOB_NAMESPACE, key),),
+        )
+        return row is not None
 
     async def enqueue(
         self,
@@ -413,6 +448,16 @@ class PgOpsStore:
             (job_id, agent, goal, Jsonb(dict(inputs)), source, jira_key),
         )
         return job_id.hex
+
+
+def is_connection_error(exc: BaseException) -> bool:
+    """The database went away, as opposed to refusing one statement."""
+    try:
+        import psycopg
+        from psycopg_pool import PoolTimeout
+    except ImportError:
+        return False
+    return isinstance(exc, (psycopg.OperationalError, psycopg.InterfaceError, PoolTimeout))
 
 
 class AdminPostedLog:

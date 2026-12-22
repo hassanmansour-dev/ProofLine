@@ -40,7 +40,7 @@ create table if not exists ops.jobs (
   goal        text not null check (char_length(goal) between 1 and 2000),
   inputs      jsonb not null default '{}' check (jsonb_typeof(inputs) = 'object'),
   source      text not null check (source in ('admin', 'schedule', 'orchestrator')),
-  jira_key    text check (jira_key ~ '^GROW-[0-9]+$'),
+  jira_key    text check (jira_key ~ '^[A-Z][A-Z0-9_]{1,9}-[1-9][0-9]{0,8}$'),
   state       text not null default 'queued'
               check (state in ('queued', 'running', 'waiting', 'done', 'failed', 'cancelled')),
   created_at  timestamptz not null default now(),
@@ -172,13 +172,16 @@ create or replace function ops.purge() returns integer
   language plpgsql security definer set search_path = '' as $$
 declare n integer; old_jobs uuid[];
 begin
-  -- A job goes with its whole family, and only when all of it is finished and old.
+  -- A job goes with its whole family, and only when all of it is finished and old. His
+  -- decisions date themselves: the worker can write the jobs' dates and not those.
   with recursive tree as (
     select id, id as root from ops.jobs where parent_id is null
     union all select j.id, t.root from ops.jobs j join tree t on j.parent_id = t.id)
   select coalesce(array_agg(t.id), '{}') into old_jobs from tree t
   where not exists (select 1 from tree x join ops.jobs j on j.id = x.id where x.root = t.root
-    and (j.state in ('queued', 'running', 'waiting') or j.updated_at > now() - interval '13 months'));
+    and (j.state in ('queued', 'running', 'waiting') or j.updated_at > now() - interval '13 months'
+      or exists (select 1 from ops.runs r join ops.approvals a on a.run_id = r.id join ops.decisions d on d.approval_id = a.id
+                 where r.job_id = j.id and d.decided_at > now() - interval '13 months')));
   perform set_config('ops.purging', 'on', true);
   delete from ops.post_metrics where post_id in (select p.id from ops.posts p join ops.approvals a on a.id = p.approval_id
     join ops.runs r on r.id = a.run_id where r.job_id = any (old_jobs));
@@ -207,8 +210,8 @@ begin
     if new.state <> 'waiting' then raise exception 'an approval starts as waiting'; end if;
     return new;
   end if;
-  if (new.run_id, new.type, new.target, new.preview, new.params, new.payload_hash, new.risk_level, new.checks, new.eval)
-     is distinct from (old.run_id, old.type, old.target, old.preview, old.params, old.payload_hash, old.risk_level, old.checks, old.eval) then
+  if (new.id, new.run_id, new.interrupt_id, new.type, new.target, new.preview, new.params, new.payload_hash, new.risk_level, new.checks, new.eval)
+     is distinct from (old.id, old.run_id, old.interrupt_id, old.type, old.target, old.preview, old.params, old.payload_hash, old.risk_level, old.checks, old.eval) then
     raise exception 'approval content is frozen: propose a new action instead';
   end if;
   if new.state in ('applied', 'manual') and not exists (
@@ -224,7 +227,8 @@ create trigger approvals_guard before insert or update on ops.approvals
   for each row execute function ops.guard_approval();
 
 -- Grants and row-level security.
-grant select, insert, update on ops.jobs, ops.runs, ops.approvals, ops.tool_calls, ops.posts to ops_worker;
+grant select, insert, update on ops.jobs, ops.runs, ops.tool_calls, ops.posts to ops_worker;
+grant select, insert, update (state, outcome) on ops.approvals to ops_worker;  -- never the content or the id
 grant select, insert, update on ops.agents to ops_worker;
 grant select, insert, update on ops.worker to ops_worker;
 grant select, insert on ops.post_metrics, ops.digests to ops_worker;

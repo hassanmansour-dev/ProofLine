@@ -17,10 +17,14 @@ checkpoint and writes what follows, so a crash at any point is repaired by the n
 - One agent run at a time, like the inbox's revisions: spend stays easy to follow.
 - The kill switch stops claiming, continuing and approving. Rejections still go through,
   because they run nothing; one with feedback waits, since it would start a revision.
+  An agent at work is cancelled within two passes and starts over later. A write in progress finishes: half
+  a write is worse than one more.
 - A run that stops (error, timeout, restart) is continued by itself, with a longer wait each
   time, until it has been started `MAX_TRIES` times without getting anywhere. Then it is
-  marked failed. Starts are counted in the database, so a worker that keeps crashing can't
-  spend without end. Executors read before they write, so continuing is safe.
+  marked failed. An agent's pass gets fewer (`MAX_AGENT_TRIES`): what a stopped pass spent
+  isn't in the run's budget, so every new try can cost up to the whole cap again. Starts
+  are counted in the database, so a worker that keeps crashing can't spend without end.
+  Executors read before they write, so continuing is safe.
 - One worker per database (`WorkerLock`).
 """
 
@@ -29,6 +33,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+import traceback
+from pathlib import Path
 from typing import Any
 
 from measured_evals import total_by_agent
@@ -37,15 +43,24 @@ from measured_ops.checks import ActionChecks
 from measured_ops.contracts import OpsState, PendingAction, Task, initial_ops_state
 from measured_ops.inbox.service import AlreadyDecided, Inbox, Refused, run_config
 from measured_ops.killswitch import KillSwitch, KillSwitchEngaged
-from measured_ops.ops_store import Job, OpsStore, RunUpdate, payload_hash
+from measured_ops.ops_store import Job, OpsStore, RunUpdate, is_connection_error, payload_hash
 from measured_ops.supervisor import task_revision
 
 log = logging.getLogger("measured_ops.bridge")
 
 MAX_TRIES = 5
+MAX_AGENT_TRIES = 2  # starts of a pass that calls models
 BACKOFF_S = 15.0  # then 4 times longer each time: 15 s, 1 min, 4 min, 16 min
 ERROR_MAX = 300
 PASTE_TYPES = frozenset({"approve_draft", "publish_post"})  # "manual" means he posts it
+
+
+def where(exc: BaseException) -> str:
+    """An exception for the log: its class and place, never its message, which can hold text
+    from a tool or a draft."""
+    frames = traceback.extract_tb(exc.__traceback__)
+    place = f" at {Path(frames[-1].filename).name}:{frames[-1].lineno}" if frames else ""
+    return f"{type(exc).__name__}{place}"
 
 
 async def no_checks(action: PendingAction) -> list[dict[str, Any]]:
@@ -74,6 +89,8 @@ class Bridge:
         self.backoff_s = backoff_s
         self._not_before: dict[str, float] = {}  # thread → when to try it again
         self._errors: dict[str, str] = {}
+        self._was_killed = False
+        self._broken: dict[str, tuple[int, float]] = {}  # thread → passes that raised, next one
 
     # ---- one pass -----------------------------------------------------------------------
 
@@ -81,12 +98,21 @@ class Bridge:
         """Bring every open run up to date, then start one more job if nothing is running.
         A run that can't be handled is logged and left for the next pass; a database that
         can't be reached raises, and nothing has been started."""
+        killed = await self._killed()
+        # Seen twice in a row: one failed read counts as on, and mustn't cost a run its work.
+        if killed and self._was_killed:
+            await self._halt()
+        self._was_killed = killed
         for job in await self.store.open_jobs():
+            tries, not_before = self._broken.get(job.thread_id, (0, 0.0))
+            if time.monotonic() < not_before:
+                continue
             try:
                 await self._reconcile(job)
-            except Exception:
-                log.exception("bridge: run %s: this pass failed; trying again", job.thread_id)
-        if self.busy or await self._killed():
+                self._broken.pop(job.thread_id, None)
+            except Exception as exc:
+                await self._raised(job, exc, tries + 1)
+        if self.busy or killed:
             return
         fresh = await self.store.claim()
         if fresh is not None:
@@ -100,6 +126,29 @@ class Bridge:
 
     async def _killed(self) -> bool:
         return await asyncio.to_thread(self.kill_switch.engaged)
+
+    async def _halt(self) -> None:
+        """The switch is on: cancel the agents at work, here and in the inbox's revisions."""
+        running = {**self._active, **self.inbox.revision_tasks()}
+        for thread_id, task in running.items():
+            snap = await self.inbox.graph.aget_state(run_config(thread_id))
+            if "execute" not in snap.next and not task.done():
+                log.warning("bridge: run %s stopped by the kill switch", thread_id)
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    async def _raised(self, job: Job, exc: Exception, tries: int) -> None:
+        """A run this pass couldn't handle. Tried again later, then given up, so one broken
+        run is visible in /admin and doesn't go round for ever."""
+        if is_connection_error(exc):
+            raise exc  # not about this run: the worker reconnects
+        log.error("bridge: run %s: this pass failed (%s)", job.thread_id, where(exc))
+        if tries < MAX_TRIES:
+            wait = self.backoff_s * 4 ** (tries - 1)
+            self._broken[job.thread_id] = (tries, time.monotonic() + wait)
+            return
+        self._broken.pop(job.thread_id, None)
+        await self.store.give_up(job, f"it could not be handled: {type(exc).__name__}")
 
     # ---- running ------------------------------------------------------------------------
 
@@ -132,9 +181,8 @@ class Bridge:
         except TimeoutError:
             self._stopped(job, f"timed out after {self.run_timeout_s:g} s")
         except Exception as exc:
-            # The class only: a message can hold text from a tool or a draft.
             self._stopped(job, type(exc).__name__)
-            log.exception("bridge: run %s stopped", thread_id)
+            log.error("bridge: run %s stopped (%s)", thread_id, where(exc))
 
     def _stopped(self, job: Job, why: str) -> None:
         self._errors[job.thread_id] = why[:ERROR_MAX]
@@ -150,14 +198,15 @@ class Bridge:
         snap = await self.inbox.graph.aget_state(run_config(thread_id))
         values: Any = snap.values or {}
         if values.get("task") is None:  # stopped before its first checkpoint
-            await self._continue(job, values, self._first_input(job))
+            await self._continue(job, values, self._first_input(job), MAX_AGENT_TRIES)
             return
         await self._mirror(job, values)
         if snap.next == ("gate",) and snap.interrupts:
             await self._at_the_gate(job, values, snap.interrupts[0])
             return
         if snap.next:
-            await self._continue(job, values, None)
+            agent_next = "call_agent" in snap.next
+            await self._continue(job, values, None, MAX_AGENT_TRIES if agent_next else MAX_TRIES)
             return
         last = values["results"][-1]
         failed = last.status == "failed"
@@ -170,11 +219,13 @@ class Bridge:
             ),
         )
 
-    async def _continue(self, job: Job, values: Any, value: OpsState | None) -> None:
+    async def _continue(
+        self, job: Job, values: Any, value: OpsState | None, max_tries: int
+    ) -> None:
         """A run between steps with nobody working on it: carry on, or give up."""
         thread_id = job.thread_id
         why = self._errors.get(thread_id)
-        if job.attempts >= MAX_TRIES:
+        if job.attempts >= max_tries:
             log.error("bridge: run %s failed after %d tries", thread_id, job.attempts)
             for action in self._unfinished(values):
                 await self.store.settle(action.id, "failed", {"detail": why})
@@ -220,7 +271,9 @@ class Bridge:
         # The decision is safe in its row, so what can't happen now happens on a later pass.
         if (decision.approved or decision.feedback) and await self._killed():
             return
-        if not decision.approved and decision.feedback and self.busy:
+        # Feedback, now or on an earlier action of this run, starts a revision: one at a time.
+        asked = [d.feedback for d in values.get("decisions") or [] if not d.approved]
+        if self.busy and any([*asked, None if decision.approved else decision.feedback]):
             return
         try:
             result = await self.inbox.decide(
@@ -245,7 +298,7 @@ class Bridge:
         try:
             return await self.checks(action)
         except Exception as exc:
-            log.exception("bridge: action %s: its checks could not run", action.id)
+            log.error("bridge: action %s: its checks could not run (%s)", action.id, where(exc))
             note = f"The checks could not run ({type(exc).__name__}), so this can't be approved."
             return [{"id": "checks", "level": "hold", "note": note}]
 

@@ -319,6 +319,14 @@ class Inbox:
         """A revision is queued or running in this process (the bridge asks, ADR-0024)."""
         return bool(self._revisions)
 
+    def revision_tasks(self) -> dict[str, asyncio.Task[None]]:
+        """The revisions queued or running here, by thread."""
+        return {
+            thread_id: task
+            for task in self._tasks
+            if (thread_id := task.get_name().removeprefix("revise:")) in self._revisions
+        }
+
     def is_revising(self, thread_id: str) -> bool:
         return thread_id in self._revisions
 
@@ -602,8 +610,10 @@ class Inbox:
         except asyncio.CancelledError:
             log.warning("inbox: revision of run %s cancelled; stopped", thread_id)
             raise
-        except Exception:
-            log.exception("inbox: revision of run %s failed; stopped", thread_id)
+        except Exception as exc:  # the class only: a message can hold text from a draft
+            log.error(
+                "inbox: revision of run %s failed (%s); stopped", thread_id, type(exc).__name__
+            )
         finally:
             self._revisions.pop(thread_id, None)
         self._stopped_here.add(thread_id)  # reached only if it didn't finish

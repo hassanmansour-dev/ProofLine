@@ -36,11 +36,13 @@ preview and params. The page sends back the hash it showed; the database refuses
 one, and the worker compares again with the checkpoint before resuming. On a mismatch
 nothing runs, the approval is withdrawn and the run fails, visibly.
 
-**5. Fails closed.** No budget file, no start. The kill switch is the file or the row in
+**5. Fails closed.** No budget file and no policy file, no start. The kill switch is the file or the row in
 /admin, whichever is on, and a switch that can't be read counts as on. With the database
-unreachable the worker does nothing and logs it. A run that stops is continued with a
-growing wait, and after five starts without progress it fails; starts are counted in the
-database, because a worker in a crash loop would otherwise get a fresh budget each time.
+unreachable the worker does nothing and logs it. A switch that is on cancels an
+agent at work; a write already going out finishes. A run that stops is continued with a
+growing wait. After five starts without progress it fails, or after two when the next step
+is an agent's pass: what a stopped pass spent isn't in the budget, so each new try can cost
+up to the cap again. Starts are counted in the database and survive a restart.
 
 **6. One worker.** A Postgres advisory lock on its own connection. A new deploy waits for
 the old one to go; a worker that loses the lock exits.

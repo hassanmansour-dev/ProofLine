@@ -13,10 +13,12 @@ from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 from zoneinfo import ZoneInfo
 
+import psycopg
 import pytest
+from langgraph.graph import END, START, StateGraph
 from ops_db import OpsDb, ops_database
 from tool_fakes import FakeJira, TriageStubAgent
 from worker_fakes import FileJira, approval_policy, triage_executors, worker_settings
@@ -30,8 +32,10 @@ from measured_ops.admin_worker import (
     queue_weekly_plan,
     serve,
 )
-from measured_ops.bridge import MAX_TRIES, Bridge
+from measured_ops.agent import AgentInput, AgentOutput
+from measured_ops.bridge import MAX_AGENT_TRIES, MAX_TRIES, Bridge
 from measured_ops.checkpoint import open_checkpointer
+from measured_ops.contracts import AgentResult, Task
 from measured_ops.echo import EchoAgent
 from measured_ops.inbox import server
 from measured_ops.inbox.service import Inbox
@@ -83,7 +87,7 @@ async def bridge_on(
     async with open_store(url) as store, open_checkpointer(url) as saver:
         await store.register(ROWS)
         graph = build_supervisor(
-            [TriageStubAgent(jira), EchoAgent("approve_draft")],
+            kwargs.pop("agents", None) or [TriageStubAgent(jira), EchoAgent("approve_draft")],
             policy,
             executors=triage_executors(jira),
             kill_switch=switch,
@@ -234,6 +238,113 @@ async def test_the_switch_in_admin_stops_new_work_and_writes(db: OpsDb) -> None:
     assert len(jira.writes) >= 1
 
 
+class _SlowState(TypedDict, total=False):
+    task: Task
+    result: AgentResult
+
+
+class SlowAgent:
+    """Works until it is cancelled, and counts how often it was started."""
+
+    name = "ops"
+
+    def __init__(self, *, error: Exception | None = None) -> None:
+        self.starts = 0
+        self.cancelled = 0
+        self.error = error
+
+    def build(self) -> Any:
+        async def work(state: _SlowState) -> dict[str, Any]:
+            self.starts += 1
+            if self.error:
+                raise self.error
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                self.cancelled += 1
+                raise
+            return {}
+
+        graph = StateGraph(_SlowState, input_schema=AgentInput, output_schema=AgentOutput)
+        graph.add_node("work", work)
+        graph.add_edge(START, "work")
+        graph.add_edge("work", END)
+        return graph.compile()
+
+
+async def test_the_switch_stops_an_agent_that_is_already_working(db: OpsDb) -> None:
+    agent = SlowAgent()
+    async with bridge_on(db, agents=[agent]) as (bridge, _, _):
+        db.enqueue("ops", "Work.")
+        await bridge.tick()
+        await asyncio.sleep(0.2)
+        assert (agent.starts, bridge.busy) == (1, True)
+        db.kill(True)
+        await bridge.tick()  # one reading could be a hiccup
+        await bridge.tick()
+        assert (agent.cancelled, bridge.busy) == (1, False)
+        assert db.sql("select status, error from ops.runs") == [("stopped", "kill switch is on")]
+        await bridge.tick()
+        assert agent.starts == 1
+        db.kill(False)
+        await bridge.tick()
+        await asyncio.sleep(0.2)
+        assert agent.starts == 2
+
+
+async def test_an_agent_that_keeps_failing_spends_two_passes_at_most(
+    db: OpsDb, caplog: pytest.LogCaptureFixture
+) -> None:
+    agent = SlowAgent(error=ValueError("text of the draft"))
+    async with bridge_on(db, agents=[agent]) as (bridge, _, _):
+        db.enqueue("ops", "Work.")
+        for _ in range(4):
+            await settle(bridge, 1)
+            db.kill(True)  # a stop in between doesn't give the tries back
+            await settle(bridge, 1)
+            db.kill(False)
+    assert agent.starts == MAX_AGENT_TRIES
+    assert db.sql("select status, error from ops.runs") == [
+        ("failed", f"stopped {MAX_AGENT_TRIES} times: ValueError")
+    ]
+    assert "text of the draft" not in caplog.text
+
+
+async def test_a_run_that_cannot_be_handled_ends_as_failed(
+    db: OpsDb, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with bridge_on(db) as (bridge, store, _):
+        db.enqueue("ops", "Triage.")
+        await settle(bridge)
+        assert len(db.queue()) == 1
+
+        async def broken(action_id: str) -> None:
+            raise ValueError("unreadable")
+
+        monkeypatch.setattr(store, "decision", broken)
+        await settle(bridge, MAX_TRIES)
+    assert states(db) == ("failed", "failed", "withdrawn")
+    [(error,)] = db.sql("select error from ops.runs")
+    assert error == "it could not be handled: ValueError"
+
+
+async def test_retention_takes_the_checkpoints_too(db: OpsDb) -> None:
+    async with bridge_on(db) as (bridge, store, _):
+        db.enqueue("ops", "Triage.")
+        await settle(bridge)
+        db.decide(db.queue()[0], False)
+        await settle(bridge)
+        assert await store.purge() == 0
+        count = "select count(*) from ops_graph.checkpoints"
+        assert db.sql(count)[0][0] > 0
+        with psycopg.connect(db.admin_url, autocommit=True) as conn:
+            conn.execute("set session_replication_role = replica")
+            conn.execute("update ops.decisions set decided_at = now() - interval '14 months'")
+            conn.execute("update ops.jobs set updated_at = now() - interval '14 months'")
+        assert await store.purge() == 1
+        assert db.sql(count) == [(0,)]
+
+
 async def test_a_plain_no_goes_through_while_the_switch_is_on(db: OpsDb) -> None:
     async with bridge_on(db) as (bridge, _, _):
         db.enqueue("ops", "Triage.")
@@ -294,7 +405,7 @@ async def test_queueing_the_same_key_twice_makes_one_job(db: OpsDb) -> None:
     async with open_store(db.worker_url) as store:
         await store.register(ROWS)
         assert await store.find("w1/a") is None
-        first = await store.enqueue("w1/a", "echo", "Do it.", {"n": 1})
+        first = await store.enqueue("w1/a", "echo", "Do it.", {"n": 1}, "DEMO-1")
         assert await store.enqueue("w1/a", "echo", "Do it.", {"n": 1}) == first
         assert await store.find("w1/a") == first
     assert db.sql("select count(*), max(source) from ops.jobs") == [(1, "orchestrator")]
@@ -307,7 +418,13 @@ async def test_the_weekly_plan_is_queued_once_and_only_on_a_sunday(db: OpsDb) ->
         await store.register([AgentRow("orchestrator", "Orchestrator", "agent")])
         assert await queue_weekly_plan(store, sunday + timedelta(days=1), tz) is None
         first = await queue_weekly_plan(store, sunday, tz)
-        assert first == await queue_weekly_plan(store, sunday + timedelta(hours=14), tz)
+        evening = sunday + timedelta(hours=14)
+        assert first == await queue_weekly_plan(store, evening, tz)
+        db.sql("update ops.jobs set state = 'failed'")
+        again = await queue_weekly_plan(store, evening, tz)
+        assert again != first
+        assert again == await queue_weekly_plan(store, evening, tz)
+        db.sql("delete from ops.jobs where state = 'failed'")
     assert db.sql("select inputs, source from ops.jobs") == [({"week": "2027-W01"}, "schedule")]
 
 
@@ -410,6 +527,11 @@ def test_the_worker_needs_the_admin_surface_a_budget_and_a_database(
     budget = tmp_path / "budget.toml"
     budget.write_text("version = 1\n[run]\nmax_calls = 5\n")
     monkeypatch.setenv("MEASURED_OPS_BUDGET_PATH", str(budget))
+    with pytest.raises(WorkerConfigError, match="demo policy"):
+        WorkerSettings.from_env()
+    policy = tmp_path / "policy.toml"
+    policy.write_text("version = 1\n[actions]\npublish_post = 'approval'\n")
+    monkeypatch.setenv("MEASURED_OPS_POLICY_PATH", str(policy))
     with pytest.raises(WorkerConfigError, match="MEASURED_OPS_DB_URL"):
         WorkerSettings.from_env()
     monkeypatch.setenv("MEASURED_OPS_DB_URL", "postgresql://ops_worker@db/ops")
