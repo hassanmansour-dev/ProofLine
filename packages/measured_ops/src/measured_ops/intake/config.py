@@ -32,6 +32,11 @@ class JiraSection(_Model):
         pattern=LABEL_PATTERN,
         description="On a ticket opened for a video he asked for, until it is closed.",
     )
+    desk_label: str = Field(
+        default="video-desk",
+        pattern=LABEL_PATTERN,
+        description="On the one ticket where videos asked for without a ticket are written.",
+    )
     issue_type: str = Field(default="Task", pattern=r"^[A-Za-z][A-Za-z ]{0,39}$")
     email_env: str = Field(default="JIRA_EMAIL", pattern=ENV_NAME)
     token_env: str = Field(default="JIRA_API_TOKEN", pattern=ENV_NAME)

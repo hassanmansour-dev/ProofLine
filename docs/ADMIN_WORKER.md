@@ -54,6 +54,10 @@ Everything from here on, word for word.
 folder, a Drive link, `none`, or `make it`, which waits for a file named after the ticket. A
 ticket that can't be used shows in `/admin` with the reason.
 
+A video asked for in `/admin` can start from an open ticket or without one (ADR-0032). Without one,
+requests and scripts go through a single standing ticket with the label `video-desk`: keep
+the ticket and its label. Apply the portal's `0023_ops_video_choices.sql` before this version of the worker.
+
 ## Stop it
 
 - **Everything, now:** the switch in `/admin`, or `python -m measured_ops.worker kill

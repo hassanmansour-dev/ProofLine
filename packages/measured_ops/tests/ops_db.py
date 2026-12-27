@@ -22,6 +22,7 @@ SCHEMA = Path(__file__).parent / "sql" / "ops_schema.sql"
 MEDIA = SCHEMA.with_name("ops_media.sql")
 SCHEDULE = SCHEMA.with_name("ops_schedule.sql")
 VIDEOS = SCHEMA.with_name("ops_videos.sql")
+CHOICES = SCHEMA.with_name("ops_video_choices.sql")
 PASSWORD = "test-only"
 CLAIMS = json.dumps({"sub": "00000000-0000-0000-0000-0000000000aa"})
 STAND_INS = """
@@ -110,6 +111,7 @@ def ops_database(server_url: str) -> Iterator[OpsDb]:
             conn.execute(MEDIA.read_bytes())
             conn.execute(SCHEDULE.read_bytes())
             conn.execute(VIDEOS.read_bytes())
+            conn.execute(CHOICES.read_bytes())
             conn.execute(sql.SQL("alter role ops_worker password {}").format(sql.Literal(PASSWORD)))
         yield OpsDb(admin_url, _with(server_url, database=name, user="ops_worker"))
     finally:
