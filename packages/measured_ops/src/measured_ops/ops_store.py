@@ -132,6 +132,11 @@ class VideoAsk:
     note: str | None
     sources: str | None = None  # what to work from, one a line
     sources_only: bool = False  # nothing else may be used
+    script: str | None = None
+    source_key: str | None = None  # the ticket he started from; None: without one
+    version: int = 1  # of the finished video: each change he asks for is a new file
+    round: int = 0  # how often he sent the finished video back
+    redo: tuple[str, ...] = ()  # the platforms a new version goes to
 
 
 @dataclass(frozen=True)
@@ -503,16 +508,24 @@ class PgOpsStore:
         row = await self._one("select jira_on from ops.controls where id")
         return row is not None and row[0]
 
-    async def video_asks(self) -> list[VideoAsk]:
-        """The videos he asked for that still need a step. None where the table isn't there."""
+    async def video_asks(self, *, ticketed: bool = False) -> list[VideoAsk]:
+        """The videos he asked for that still need a step. With `ticketed`: the ones whose ticket
+        is read as a post, and before them the ones that ended in the last hour, because Jira's
+        search can list a ticket for a while after its label is gone. None where the table isn't."""
         import psycopg
 
+        which = "state not in ('script', 'made', 'stopped')"
+        if ticketed:
+            which = (
+                "jira_key is not null and (state in ('making', 'made', 'redo') or (state in"
+                " ('stopping', 'stopped') and updated_at > now() - interval '1 hour'))"
+            )
         try:
             rows = await self._all(
                 "select id::text, topic, caption, title, channels, post_at, state, jira_key,"
-                " script_caption, script_seen, feedback, note, sources, sources_only"
-                " from ops.video_asks"
-                " where state not in ('script', 'made', 'stopped') order by created_at"
+                " script_caption, script_seen, feedback, note, sources, sources_only, script,"
+                " source_key, version, round, coalesce(redo, '{}') from ops.video_asks"
+                f" where {which} order by state in ('stopping', 'stopped') desc, created_at"
             )
         except (
             psycopg.errors.UndefinedTable,
@@ -520,7 +533,39 @@ class PgOpsStore:
             psycopg.errors.InsufficientPrivilege,
         ):
             return []
-        return [VideoAsk(r[0], r[1], r[2], r[3], tuple(r[4]), *r[5:]) for r in rows]
+        fixed: list[list[Any]] = [[tuple(x) if isinstance(x, list) else x for x in r] for r in rows]
+        return [VideoAsk(*r) for r in fixed]
+
+    async def settling(self, jira_key: str) -> bool:
+        """A post of this ticket he said no to is still being closed: it counts as open."""
+        row = await self._one(
+            "select exists (select 1 from ops.jobs j join ops.runs r on r.job_id = j.id"
+            " join ops.approvals a on a.run_id = r.id join ops.decisions d on d.approval_id = a.id"
+            " where j.jira_key = %s and j.state in ('queued', 'running', 'waiting')"
+            " and not d.approved)",
+            (jira_key,),
+        )
+        return bool(row and row[0])
+
+    async def show_open_tickets(self, tickets: Sequence[tuple[str, str]]) -> None:
+        """The tickets he can start a video from (key, summary). Nothing where the table isn't."""
+        import psycopg
+
+        try:
+            async with self._pool.connection() as conn, conn.transaction():
+                await conn.execute(
+                    "delete from ops.open_tickets where jira_key <> all(%s)",
+                    ([key for key, _ in tickets],),
+                )
+                for place, (key, summary) in enumerate(tickets):
+                    await conn.execute(
+                        "insert into ops.open_tickets (jira_key, summary, place) values (%s, %s, %s)"
+                        " on conflict (jira_key) do update set summary = excluded.summary,"
+                        " place = excluded.place, updated_at = now()",
+                        (key, summary[:300], place),
+                    )
+        except (psycopg.errors.UndefinedTable, psycopg.errors.InsufficientPrivilege):
+            return
 
     async def move_video(self, ask: VideoAsk, state: str, **changed: str | None) -> bool:
         """One step along. False: it was moved meanwhile, by him or by another pass. What may

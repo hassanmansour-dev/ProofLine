@@ -168,6 +168,7 @@ class World:
         self.jira_status = 200
         self.downloads = 0
         self.said: list[dict[str, Any]] = []  # every comment, oldest first
+        self.search: list[dict[str, Any]] | None = None  # what a search still says, if it lags
         self.opened = 0
 
     def say(self, key: str, body: Any) -> str:
@@ -217,8 +218,24 @@ class World:
                     have = have | {label["add"]} if "add" in label else have - {label["remove"]}
                     issue["fields"]["labels"] = sorted(have)
                 return httpx.Response(204)
-            [label] = re.findall(r'labels = "([^"]+)"', request.url.params["jql"])
-            found = [i for i in self.issues if label in i["fields"].get("labels", ["post"])]
+            if request.method == "GET" and "/issue/" in path:
+                issue = next((i for i in self.issues if i["key"] == path.split("/")[-1]), None)
+                if issue is None:
+                    return httpx.Response(404)
+                category = {"statusCategory": {"key": issue.get("category", "new")}}
+                have = issue["fields"].get("labels", [])
+                fields = {"labels": have, "status": category}
+                return httpx.Response(200, json={"key": issue["key"], "fields": fields})
+            jql = request.url.params["jql"]
+            if "not in" in jql:
+                out = set(re.findall(r'"([^"]+)"', jql.split("not in")[1]))
+                rest = [
+                    i for i in self.issues if not out & set(i["fields"].get("labels", ["post"]))
+                ]
+                return httpx.Response(200, json={"issues": rest})
+            [label] = re.findall(r'labels = "([^"]+)"', jql)
+            known = self.issues if self.search is None else self.search
+            found = [i for i in known if label in i["fields"].get("labels", ["post"])]
             return httpx.Response(200, json={"issues": found})
         if host == "oauth2.googleapis.com":
             return httpx.Response(200, json={"access_token": "g"})
@@ -402,9 +419,10 @@ def ask(
     at: datetime | None = None,
     sources: str | None = None,
     only: bool = False,
+    ticket: str | None = None,
 ) -> str:
     said = desk.db.rpc(
-        "ops_video_ask(%s, %s, %s, %s, %s, %s, %s)",
+        "ops_video_ask(%s, %s, %s, %s, %s, %s, %s, %s)",
         "Why one good\nanswer proves nothing",
         list(channels),
         caption,
@@ -412,6 +430,7 @@ def ask(
         at,
         sources,
         only,
+        ticket,
     )
     assert said == "recorded"
     [[found]] = desk.db.sql("select id::text from ops.video_asks order by created_at desc limit 1")
@@ -428,84 +447,306 @@ def answer(desk: Desk, ask_id: str, verdict: str, seen: str | None, feedback: st
     return desk.db.rpc("ops_video_decide(%s, %s, %s, %s)", ask_id, verdict, seen, feedback)
 
 
-async def test_a_video_he_asks_for_gets_a_ticket_then_a_script_then_his_yes(desk: Desk) -> None:
+def story(desk: Desk, key: str = "DEMO-7", *labels: str) -> dict[str, Any]:
+    """A ticket of his that has nothing to do with posts yet."""
+    desk.world.ticket(key, "As a reader I want", "Video: a word that is no field here")
+    issue = desk.world.issues[-1]
+    issue["fields"].update(summary="A story to tell", labels=list(labels))
+    return issue
+
+
+def said(desk: Desk, key: str) -> list[str]:
+    return [plain_text(c["body"]) for c in desk.world.said if c["key"] == key]
+
+
+def waiting(desk: Desk) -> list[dict[str, Any]]:
+    """What /admin shows as waiting: the queued jobs, brought to their approval by hand."""
+    for job, inputs in desk.db.sql("select id, inputs from ops.jobs where state = 'queued'"):
+        desk.db.sql("update ops.jobs set state = 'waiting' where id = %s", job)
+        [[run]] = desk.db.sql(
+            "insert into ops.runs (job_id, thread_id, agent_id) values (%s, %s, 'content')"
+            " returning id",
+            job,
+            str(job),
+        )
+        desk.db.sql(
+            "insert into ops.approvals (id, run_id, interrupt_id, type, target, preview, params,"
+            " payload_hash, risk_level) values (gen_random_uuid(), %s, 'i', 'publish_post', %s,"
+            " 'p', %s::jsonb, %s, 'high')",
+            run,
+            f"post:{inputs['channel']}",
+            json.dumps(inputs),
+            hashlib.sha256(json.dumps(inputs).encode()).hexdigest(),
+        )
+    return desk.db.queue()
+
+
+def settled(desk: Desk) -> None:
+    """The worker closes what he said no to."""
+    desk.db.sql(
+        "update ops.jobs j set state = 'done' where exists (select 1 from ops.runs r"
+        " join ops.approvals a on a.run_id = r.id join ops.decisions d on d.approval_id = a.id"
+        " where r.job_id = j.id and not d.approved)"
+    )
+
+
+def reply(desk: Desk, items: list[Any], verdict: str, note: str | None, words: str | None) -> Any:
+    ids, hashes = [i["id"] for i in items], [i["payload_hash"] for i in items]
+    return desk.db.rpc(
+        "ops_video_answer(%s::uuid[], %s, %s, %s, %s)", ids, hashes, verdict, note, words
+    )
+
+
+async def test_without_a_ticket_an_idea_gets_one_only_after_his_yes(desk: Desk) -> None:
     desk.now = datetime.now(UTC)  # the database checks his time against its own clock
     due = (desk.now + timedelta(days=3)).replace(second=0, microsecond=0)
     one = ask(desk, "linkedin_personal", "tiktok", at=due)
-    assert await desk.run(2) == []  # no label "post" yet: the intake does not read it
-    [issue] = desk.world.issues
-    assert desk.world.opened == 1
-    assert issue["fields"]["summary"] == "Video: Why one good answer proves nothing"
-    assert issue["fields"]["labels"] == ["video-ask", f"ask-{one}"]
-    described = plain_text(issue["fields"]["description"])
-    assert "Video: make it" in described
-    assert "About: Why one good answer proves nothing" in described
-    assert video_ask(desk, one)[:2] == ("writing", issue["key"])
+    mark = f"ask-{one[:8]}"
+    assert await desk.run(2) == []
+    [table] = desk.world.issues  # the standing ticket, and none for the idea
+    assert table["fields"]["labels"] == ["video-desk"]
+    [request] = said(desk, table["key"])
+    assert request.startswith(f"VIDEO ASKED FOR IN OPS, {mark}\n\nPlatforms: linkedin, tiktok")
+    assert "About: Why one good answer proves nothing" in request
+    assert "Caption:" not in request  # so one is written with the script
+    assert video_ask(desk, one)[:2] == ("writing", None)
 
-    desk.world.say(issue["key"], "A note that is no script.")
-    desk.world.say(issue["key"], "SCRIPT\nN: A line.\n\nG: Another.\nCAPTION\nThe words.\n#tag")
+    desk.world.say(table["key"], "SCRIPT ask-00000000\nN: For another.\nCAPTION\nNo.")
+    desk.world.say(table["key"], "SCRIPT\nN: For nobody.\nCAPTION\nNo.")
     await desk.run()
-    assert video_ask(desk, one) == (
-        "script", issue["key"], "N: A line.\n\nG: Another.", "The words.\n#tag", "101", None
-    )  # fmt: skip
-    assert answer(desk, one, "changes", "101", "Shorter.") == "recorded"
+    assert video_ask(desk, one)[0] == "writing"
+    seen = desk.world.say(table["key"], f"SCRIPT {mark}\nN: A.\n\nG: B.\nCAPTION\nWords.\n#tag")
+    await desk.run()
+    assert video_ask(desk, one) == ("script", None, "N: A.\n\nG: B.", "Words.\n#tag", seen, None)
+    assert answer(desk, one, "changes", seen, "Shorter.") == "recorded"
     await desk.run(2)
-    assert desk.world.comments == [(issue["key"], "Changes asked for: Shorter.")]
+    assert said(desk, table["key"])[-1] == f"Changes asked for, {mark}:\n\nShorter."
     assert video_ask(desk, one)[0] == "writing"  # the old script is not shown again
-
-    newer = desk.world.say(issue["key"], "Script:\nN: Short.\nCaption:\nFewer words.")
+    seen = desk.world.say(table["key"], f"Script {mark}:\nN: Short.\nCaption:\nFewer words.")
     await desk.run()
-    assert video_ask(desk, one)[2:5] == ("N: Short.", "Fewer words.", newer)
-    assert "post" not in issue["fields"]["labels"]
-    assert desk.jobs() == []
-    assert answer(desk, one, "approve", newer, None) == "recorded"
+    assert len(desk.world.issues) == 1
+
+    assert answer(desk, one, "approve", seen, None) == "recorded"
     rows = await desk.run()
-    assert "post" in issue["fields"]["labels"]
-    ticket = read_ticket(issue["key"], "S", issue["fields"]["description"], PLATFORMS, ZONE)
+    [_, own] = desk.world.issues
+    assert own["fields"]["summary"] == "Video: Why one good answer proves nothing"
+    assert own["fields"]["labels"] == [f"ask-{one}", "post", "video-ask"]
+    assert said(desk, own["key"]) == [
+        "SCRIPT\n\nN: Short.\n\nCAPTION\n\nFewer words.",
+        f"MAKE THE VIDEO\n\nFile: {own['key']}.mp4",
+    ]
+    assert said(desk, table["key"])[-1] == f"Approved, {mark}: it is {own['key']} now."
+    ticket = read_ticket(own["key"], "S", own["fields"]["description"], PLATFORMS, ZONE)
     assert (ticket.text, ticket.video.kind, ticket.post_at) == ("Fewer words.", "make", due)
-    assert ticket.channels == ("linkedin_personal", "tiktok")
     assert ticket.title == "Why one good answer proves nothing"
-    assert rows[0][:2] == (issue["key"], "waiting")
+    assert rows[0][:2] == (own["key"], "waiting")
     assert video_ask(desk, one)[0] == "making"
 
-    desk.world.video(f"{issue['key']}.mp4")
+    # A pass cut off after the ticket was opened finds it, and says nothing twice.
+    before = len(desk.world.said)
+    desk.db.sql("update ops.video_asks set state = 'approved', jira_key = null")
+    await desk.run()
+    assert (desk.world.opened, len(desk.world.said)) == (2, before)
+
+    desk.world.video(f"{own['key']}.mp4")
     await desk.run(2)
     assert video_ask(desk, one)[0] == "made"
     assert [j[0]["channel"] for j in desk.jobs()] == ["linkedin_personal", "tiktok"]
     assert {j[0]["text"] for j in desk.jobs()} == {"Fewer words."}
 
 
-async def test_his_own_caption_is_the_one_posted_and_a_stop_closes_the_ticket(desk: Desk) -> None:
+async def test_an_idea_he_drops_never_becomes_a_ticket(desk: Desk) -> None:
     one = ask(desk, "tiktok", caption="My words.")
     await desk.run()
-    [issue] = desk.world.issues
-    seen = desk.world.say(issue["key"], "SCRIPT\nN: A line.")
+    [table] = desk.world.issues
+    assert said(desk, table["key"])[0].endswith("Caption:\n\nMy words.")
+    seen = desk.world.say(table["key"], f"SCRIPT ask-{one[:8]}\nN: A line.")
     await desk.run()
     assert video_ask(desk, one)[2:5] == ("N: A line.", None, seen)
-    assert answer(desk, one, "approve", seen, None) == "recorded"
-    await desk.run()
-    assert plain_text(issue["fields"]["description"]).endswith("Caption:\n\nMy words.")
     assert answer(desk, one, "stop", None, None) == "recorded"
     await desk.run(2)
-    assert issue["fields"]["labels"] == [f"ask-{one}"]
-    assert desk.world.comments[-1][1].startswith("Stopped.")
-    assert len(desk.world.comments) == 1
-    assert video_ask(desk, one)[0] == "stopped"
-
-    two = ask(desk, "tiktok")  # stopped before it had a ticket: nothing is opened
+    assert said(desk, table["key"])[-1] == f"Stopped, ask-{one[:8]}."
+    assert video_ask(desk, one)[:2] == ("stopped", None)
+    two = ask(desk, "tiktok")  # stopped before it was passed on: nothing is said
     assert answer(desk, two, "stop", None, None) == "recorded"
+    before = len(desk.world.said)
     await desk.run()
-    assert desk.world.opened == 1
-    assert video_ask(desk, two)[:2] == ("stopped", None)
+    assert (len(desk.world.issues), len(desk.world.said)) == (1, before)
 
 
-async def test_the_sources_he_names_and_their_rule_are_in_the_ticket(desk: Desk) -> None:
+async def test_a_ticket_he_starts_from_keeps_its_own_text(desk: Desk) -> None:
+    issue = story(desk)
+    text_before = json.dumps(issue["fields"]["description"])
+    await desk.run()
+    assert desk.db.rpc("ops_open_tickets()") == [
+        {"jira_key": "DEMO-7", "summary": "A story to tell"}
+    ]
+    one = ask(desk, "tiktok", ticket="DEMO-7")
+    await desk.run(2)
+    assert desk.world.opened == 0
+    assert issue["fields"]["labels"] == [f"ask-{one}", "video-ask"]
+    [request] = said(desk, "DEMO-7")
+    assert "What it is about: this ticket." in request
+    seen = desk.world.say("DEMO-7", "SCRIPT\nN: A.\nCAPTION\nWords.")
+    await desk.run()
+    assert answer(desk, one, "approve", seen, None) == "recorded"
+    rows = await desk.run()
+    assert rows[0][:2] == ("DEMO-7", "waiting")
+    desk.world.video("DEMO-7.mp4")
+    await desk.run(2)
+    assert video_ask(desk, one)[0] == "made"
+    [[inputs, key, _]] = desk.jobs()
+    assert (inputs["text"], inputs["channel"], key) == ("Words.", "tiktok", "DEMO-7")
+    assert json.dumps(issue["fields"]["description"]) == text_before
+
+
+@pytest.mark.parametrize("why", ["closed", "used", "gone"])
+async def test_a_ticket_that_cannot_be_used_is_said(desk: Desk, why: str) -> None:
+    issue = story(desk, "DEMO-7", *(["post"] if why == "used" else []))
+    issue["category"] = "done" if why == "closed" else "new"
+    one = ask(desk, "tiktok", ticket="DEMO-8" if why == "gone" else "DEMO-7")
+    await desk.run()
+    assert video_ask(desk, one)[0] == "stopped"
+    assert "Choose another ticket" in video_ask(desk, one)[5]
+    assert desk.world.said == []
+
+
+async def to_made(desk: Desk, one: str, key: str) -> None:
+    await desk.run()
+    seen = desk.world.say(key, "SCRIPT\nN: A.\nCAPTION\nWords.")
+    await desk.run()
+    assert answer(desk, one, "approve", seen, None) == "recorded"
+    await desk.run()
+
+
+async def test_a_finished_video_he_sends_back_is_made_again(desk: Desk) -> None:
+    story(desk)
+    one = ask(desk, "tiktok", "linkedin_personal", ticket="DEMO-7")
+    await to_made(desk, one, "DEMO-7")
+    desk.world.video("DEMO-7.mp4")
+    await desk.run(2)
+    first = waiting(desk)
+    assert {i["video_ask"] for i in first} == {one}
+    assert all(i["own_words"] for i in first)
+    assert reply(desk, first, "changes", "Slower at the end.", None) == "recorded"
+    await desk.run(2)  # his no is not recorded everywhere yet: nothing moves
+    assert video_ask(desk, one)[0] == "redo"
+    settled(desk)
+    rows = await desk.run(2)
+    assert said(desk, "DEMO-7")[-1] == (
+        "MAKE THE VIDEO\n\nFile: DEMO-7-v2.mp4\n\nChanges asked for:\n\nSlower at the end."
+    )
+    assert video_ask(desk, one)[0] == "making"
+    assert "DEMO-7-v2.mp4" in rows[0][2]  # the first version is still there and is not taken
+    assert len(desk.jobs()) == 2
+    desk.world.video("DEMO-7-v2.mp4", file_id="drivefile02")
+    await desk.run(2)
+    assert video_ask(desk, one)[0] == "made"
+    second = waiting(desk)
+    assert len(second) == 2
+    assert second[0]["params"]["video"]["name"] == "DEMO-7-v2.mp4"
+
+    # Only the words: the same video, at once. And back to the first words after that.
+    for words in ("Better words.", "Words."):
+        assert reply(desk, waiting(desk), "changes", None, words) == "recorded"
+        settled(desk)
+        before = len(desk.world.said)
+        await desk.run(3)
+        assert len(desk.world.said) == before
+        again = waiting(desk)
+        assert [i["params"]["text"] for i in again] == [words, words]
+        assert again[0]["params"]["video"]["name"] == "DEMO-7-v2.mp4"
+        assert video_ask(desk, one)[0] == "made"
+
+
+async def test_no_can_simply_end_it(desk: Desk) -> None:
+    issue = story(desk)
+    one = ask(desk, "tiktok", "linkedin_personal", ticket="DEMO-7")
+    await to_made(desk, one, "DEMO-7")
+    desk.world.video("DEMO-7.mp4")
+    await desk.run(2)
+    items = {i["params"]["channel"]: i for i in waiting(desk)}
+    assert reply(desk, [items["linkedin_personal"]], "end", None, None) == "recorded"
+    settled(desk)
+    assert (await desk.run(2))[0][1] == "queued"
+    assert len(desk.jobs()) == 2  # it is not asked again
+    assert reply(desk, [items["tiktok"]], "end", None, None) == "recorded"
+    settled(desk)
+    assert await desk.run(2) == []  # off the list, with nothing left to do
+    assert issue["fields"]["labels"] == [f"ask-{one}"]
+    assert video_ask(desk, one)[0] == "stopped"
+    assert said(desk, "DEMO-7")[-1].startswith("Stopped.")
+
+    # The same ticket for another video: neither the old script nor the old file counts.
+    two = ask(desk, "tiktok", ticket="DEMO-7")
+    await desk.run(2)
+    assert video_ask(desk, two)[0] == "writing"
+    await to_made(desk, two, "DEMO-7")
+    assert said(desk, "DEMO-7")[-1] == "MAKE THE VIDEO\n\nFile: DEMO-7-v2.mp4"
+    await desk.run(2)
+    assert video_ask(desk, two)[0] == "making"
+
+
+async def test_a_jira_search_that_lags_brings_nothing_old_back(desk: Desk) -> None:
+    one = ask(desk, "tiktok", "linkedin_personal")
+    await desk.run()
+    [table] = desk.world.issues
+    seen = desk.world.say(table["key"], f"SCRIPT ask-{one[:8]}\nN: A.\nCAPTION\nOld words.")
+    await desk.run()
+    assert answer(desk, one, "approve", seen, None) == "recorded"
+    await desk.run()
+    key = video_ask(desk, one)[1]
+    desk.world.video(f"{key}.mp4")
+    await desk.run(2)
+    desk.world.search = json.loads(json.dumps(desk.world.issues))  # from here on it is behind
+    assert reply(desk, waiting(desk), "changes", None, "New words.") == "recorded"
+    settled(desk)
+    await desk.run(2)
+    again = waiting(desk)
+    assert [i["params"]["text"] for i in again] == ["New words.", "New words."]
+    desk.world.search = json.loads(json.dumps(desk.world.issues))  # it knows the new words now
+    assert reply(desk, again, "end", None, None) == "recorded"
+    settled(desk)
+    await desk.run(3)
+    assert video_ask(desk, one)[0] == "stopped"
+    assert waiting(desk) == []
+
+
+async def test_a_post_that_ended_does_not_come_back_when_its_time_passes(desk: Desk) -> None:
+    desk.now = datetime.now(UTC)
+    story(desk)
+    one = ask(desk, "tiktok", at=desk.now + timedelta(hours=2), ticket="DEMO-7")
+    await to_made(desk, one, "DEMO-7")
+    desk.world.video("DEMO-7.mp4")
+    await desk.run(2)
+    [item] = waiting(desk)
+    assert desk.db.decide(item, True) == "recorded"
+    assert desk.db.rpc("ops_cancel(%s)", item["id"]) == "recorded"
+    desk.db.sql("update ops.jobs set state = 'done'")
+    desk.now += timedelta(hours=3)
+    await desk.run(2)
+    assert len(desk.jobs()) == 1
+
+
+async def test_a_time_that_passed_while_it_was_made_is_dropped(desk: Desk) -> None:
+    desk.now = datetime.now(UTC)
+    story(desk)
+    one = ask(desk, "tiktok", at=desk.now + timedelta(hours=2), ticket="DEMO-7")
+    await to_made(desk, one, "DEMO-7")
+    desk.world.video("DEMO-7.mp4")
+    desk.now += timedelta(hours=3)
+    await desk.run(2)
+    [[inputs, _, _]] = desk.jobs()
+    assert "post_at" not in inputs  # it waits for his yes, and goes out after it
+
+
+async def test_the_sources_he_names_and_their_rule_are_passed_on(desk: Desk) -> None:
     ask(desk, "tiktok", sources="https://example.com/a\n\n  A book.pdf \nCaption: not a field")
     ask(desk, "tiktok", sources="A book.pdf", only=True)
     await desk.run()
-    first, second = (plain_text(i["fields"]["description"]) for i in desk.world.issues)
+    first, second = said(desk, desk.world.issues[0]["key"])
     assert "Sources: these first\n\nSource: https://example.com/a\n\nSource: A book.pdf" in first
-    assert "Sources: only these\n\nSource: A book.pdf\n\nCaption:" in second
+    assert "Sources: only these\n\nSource: A book.pdf" in second
     assert "Source: Caption: not a field" in first  # a source cannot pass for the caption
 
 
@@ -514,8 +755,8 @@ async def test_a_script_that_cannot_be_shown_is_said_and_nothing_moves_by_itself
 ) -> None:
     one = ask(desk, "tiktok")
     await desk.run()
-    [issue] = desk.world.issues
-    desk.world.say(issue["key"], "SCRIPT\nN: A line with no caption under it.")
+    [table] = desk.world.issues
+    desk.world.say(table["key"], f"SCRIPT ask-{one[:8]}\nN: A line with no caption under it.")
     await desk.run()
     assert video_ask(desk, one)[0] == "writing"
     assert "without a caption" in video_ask(desk, one)[5]
@@ -523,11 +764,12 @@ async def test_a_script_that_cannot_be_shown_is_said_and_nothing_moves_by_itself
     await desk.run()
     assert "Jira answered HTTP 503" in video_ask(desk, one)[5]
     desk.world.jira_status = 200
-    # A ticket opened by a pass that then lost the database is found, not opened again.
-    desk.db.sql("update ops.video_asks set state = 'asked', jira_key = null")
+    # A request written by a pass that then lost the database is not written again.
+    before = len(desk.world.said)
+    desk.db.sql("update ops.video_asks set state = 'asked'")
     await desk.run()
-    assert desk.world.opened == 1
-    assert video_ask(desk, one)[:2] == ("writing", issue["key"])
+    assert (desk.world.opened, len(desk.world.said)) == (1, before)
+    assert video_ask(desk, one)[:2] == ("writing", None)
     # The worker's login cannot say yes for him.
     async with open_store(desk.db.worker_url) as store:
         [found] = await store.video_asks()

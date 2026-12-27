@@ -79,6 +79,12 @@ def as_doc(text: str) -> dict[str, Any]:
 
 
 @dataclass(frozen=True)
+class TicketState:
+    labels: tuple[str, ...]
+    closed: bool
+
+
+@dataclass(frozen=True)
 class RawTicket:
     key: str
     summary: str
@@ -134,6 +140,44 @@ class Jira(_Http):
         except (KeyError, TypeError):
             raise ToolError("Jira gave an unexpected answer") from None
         return next((k for k in keys if k.startswith(f"{self._project}-")), None)
+
+    async def open_tickets(self, without: tuple[str, ...]) -> list[tuple[str, str]]:
+        """Key and summary of this project's open tickets with none of these labels, the ones
+        changed last first. A hundred at most: it is a list to choose from."""
+        names = ", ".join(f'"{x}"' for x in without)
+        jql = (
+            f'project = "{self._project}" AND statusCategory != Done'
+            f" AND (labels is EMPTY OR labels not in ({names})) ORDER BY updated DESC"
+        )
+        params = {"jql": jql, "fields": "summary", "maxResults": "100"}
+        url = f"{self._site}/rest/api/3/search/jql"
+        body = await self._json("GET", url, params=params, auth=self._auth)
+        try:
+            found = [(str(i["key"]), str(i["fields"]["summary"])) for i in body["issues"]]
+        except (KeyError, TypeError):
+            raise ToolError("Jira gave an unexpected answer") from None
+        return [(k, s) for k, s in found if k.startswith(f"{self._project}-")]
+
+    async def state(self, key: str) -> TicketState | None:
+        """Its labels and whether it is closed. None: no such ticket in this project."""
+        if not key.startswith(f"{self._project}-"):
+            return None
+        url = f"{self._site}/rest/api/3/issue/{quote(key)}"
+        params = {"fields": "labels,status"}
+        answer = await self._send("GET", url, params=params, auth=self._auth)
+        if answer.status_code == 404:
+            return None
+        if answer.status_code >= 400:
+            raise ToolError(f"Jira refused (HTTP {answer.status_code})")
+        try:
+            body = answer.json()
+            if body["key"] != key:  # moved to another project
+                return None
+            fields = body["fields"]
+            closed = fields["status"]["statusCategory"]["key"] == "done"
+            return TicketState(tuple(map(str, fields.get("labels") or [])), closed)
+        except (ValueError, KeyError, TypeError):
+            raise ToolError("Jira gave an unexpected answer") from None
 
     async def create(self, kind: str, summary: str, text: str, labels: list[str]) -> str:
         fields = {

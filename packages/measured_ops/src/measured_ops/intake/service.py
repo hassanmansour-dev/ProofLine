@@ -18,11 +18,11 @@ from uuid import NAMESPACE_URL, uuid5
 
 from pydantic import ValidationError
 
-from measured_ops.intake.clients import Drive, DriveFile, Jira, RawTicket, Storage
+from measured_ops.intake.clients import Drive, DriveFile, Jira, RawTicket, Storage, as_doc
 from measured_ops.intake.config import IntakeConfig, load_intake_config
 from measured_ops.intake.ticket import PostTicket, TicketProblem, read_ticket
-from measured_ops.intake.videos import VideoAsks
-from measured_ops.ops_store import PgOpsStore, TicketRow, UntoldPost
+from measured_ops.intake.videos import VideoAsks, file_name
+from measured_ops.ops_store import PgOpsStore, TicketRow, UntoldPost, VideoAsk
 from measured_ops.posting.checks import SHAPE as VIDEO_ONLY
 from measured_ops.posting.facts import PostingFacts
 from measured_ops.tools.errors import ToolConfigError, ToolError
@@ -36,9 +36,10 @@ AHEAD = timedelta(days=28)  # a video's link lasts 30 days
 LINK_DAYS = 30
 KEEP = timedelta(days=1)
 CLEAN_S = 3600.0
+LIST_S = 600.0
 LINK_WAIT = timedelta(hours=2)  # how long to wait for Buffer to know the post's address
 NAMES = uuid5(NAMESPACE_URL, "measured-ops/drive")
-NO_VIDEO_YET = "The video isn't made yet. It is picked up once {key}.mp4 is in the Drive folder."
+NO_VIDEO_YET = "The video isn't made yet. It is picked up once {name} is in the Drive folder."
 
 FindLink = Callable[[str], Awaitable[str | None]]  # a Buffer post id → where it can be seen
 
@@ -61,7 +62,7 @@ class Intake:
         self.config, self.facts, self.store = config, facts, store
         self.jira, self.drive, self.storage = jira, drive, storage
         self.find_link, self.now = find_link, now
-        self._clean_at = 0.0
+        self._clean_at = self._list_at = 0.0
         self.videos = VideoAsks(config, store, jira)
 
     async def run(self) -> None:
@@ -70,6 +71,9 @@ class Intake:
             await self._step("moving videos along", self.videos.run())
             if await self.store.jira_on():
                 await self._step("reading tickets", self._read(self.jira))
+                if time.monotonic() >= self._list_at:
+                    self._list_at = time.monotonic() + LIST_S
+                    await self._step("listing open tickets", self._list(self.jira))
         if self.storage is not None and time.monotonic() >= self._clean_at:
             self._clean_at = time.monotonic() + CLEAN_S
             await self._step("deleting finished videos", self._clean(self.storage))
@@ -84,21 +88,42 @@ class Intake:
 
     # ---- tickets → jobs -----------------------------------------------------------------
 
+    async def _list(self, jira: Jira) -> None:
+        """What he can start a video from in /admin."""
+        j = self.config.jira
+        await self.store.show_open_tickets(
+            await jira.open_tickets((j.label, j.video_label, j.desk_label))
+        )
+
     async def _read(self, jira: Jira) -> None:
         rows: list[TicketRow] = []
         files: list[DriveFile] | None = None
+        asks = {a.jira_key: a for a in await self.store.video_asks(ticketed=True)}
         for raw in await jira.tickets():
+            ask = asks.get(raw.key)
+            if ask is not None and ask.state in ("stopping", "stopped"):
+                continue  # he ended it: Jira just hasn't caught up with the label
+            if ask is not None and ask.state == "redo":
+                rows.append(_row(raw, "waiting", "Your changes are on their way."))
+                continue
             try:
                 ticket = read_ticket(
                     raw.key,
                     raw.summary,
-                    raw.description,
+                    # For a video he asked for, what he said in /admin counts, not the description:
+                    # that is his own text on a ticket he started from, and on another one Jira
+                    # may still give the words of before a change.
+                    raw.description
+                    if ask is None
+                    else as_doc(
+                        self.videos.ticket_text(ask, ask.caption or ask.script_caption or "")
+                    ),
                     self.config.platforms,
                     self.config.zone,
                 )
                 if ticket.video.kind != "none" and files is None and self.drive is not None:
                     files = await self.drive.files()
-                rows.append(await self._one(ticket, files))
+                rows.append(await self._one(ticket, files, ask))
             except TicketProblem as exc:
                 # A mistake in a ticket whose posts are already queued needs nothing from him.
                 queued = await self.store.ticket_posts(raw.key)
@@ -107,24 +132,30 @@ class Intake:
                 rows.append(_row(raw, "waiting", f"{exc}. Trying again in a few minutes."))
         await self.store.show_tickets(rows)
 
-    async def _one(self, ticket: PostTicket, files: list[DriveFile] | None) -> TicketRow:
+    async def _one(
+        self, ticket: PostTicket, files: list[DriveFile] | None, ask: VideoAsk | None = None
+    ) -> TicketRow:
         taken = await self.store.ticket_posts(ticket.key)
         left = [c for c in ticket.channels if c not in taken]
         if not left:
             return TicketRow(ticket.key, ticket.summary, "queued")
-        if ticket.post_at is not None:
+        # A time that passed while the video was being made is dropped: the post still waits for
+        # his yes, and goes out after it.
+        late = ask is not None and ticket.post_at is not None and ticket.post_at < self.now()
+        if ticket.post_at is not None and not late:
             if ticket.post_at < self.now():
                 raise TicketProblem('The time in "Post at" has passed. Write a new one.')
             if ticket.post_at > self.now() + AHEAD:
                 return TicketRow(
                     ticket.key, ticket.summary, "waiting", "Picked up four weeks before its date."
                 )
-        file = self._file(ticket, files)
+        file = self._file(ticket, files, ask)
         needs = [c for c in left if self.facts.channel(c).platform in VIDEO_ONLY]
         if ticket.video.kind == "none" and needs:
             raise TicketProblem("TikTok, Instagram and YouTube need a video.")
         if ticket.video.kind == "make" and file is None:
-            note = NO_VIDEO_YET.format(key=ticket.key)
+            name = file_name(ask) if ask is not None else f"{ticket.key}.mp4"
+            note = NO_VIDEO_YET.format(name=name)
             return TicketRow(ticket.key, ticket.summary, "waiting", note)
 
         new = 0
@@ -132,6 +163,10 @@ class Intake:
             inputs = self._inputs(ticket, channel, file)
             blob = json.dumps(inputs, sort_keys=True).encode()
             key = f"ticket/{ticket.key}/{channel}/{hashlib.sha256(blob).hexdigest()[:16]}"
+            if ask is not None and ask.round:  # words he went back to are asked again too
+                key += f"/{ask.round}"
+            if late:  # after the key: the same post without its time is not a new one
+                inputs.pop("post_at", None)
             if await self.store.find(key):
                 continue  # rejected or failed as it is: only a changed ticket is asked again
             if file is not None:
@@ -142,7 +177,8 @@ class Intake:
             new += 1
         if not new and not taken:
             raise TicketProblem(
-                "You rejected this version, or it failed. Change the ticket to try again."
+                "You rejected this version, or it failed. Change the ticket to try again, or take"
+                f' the label "{self.config.jira.label}" off it to end it.'
             )
         return TicketRow(ticket.key, ticket.summary, "queued")
 
@@ -164,7 +200,9 @@ class Intake:
             raise TicketProblem(f"The {where} can't be posted: {first['msg']}.") from None
         return inputs
 
-    def _file(self, ticket: PostTicket, files: list[DriveFile] | None) -> DriveFile | None:
+    def _file(
+        self, ticket: PostTicket, files: list[DriveFile] | None, ask: VideoAsk | None = None
+    ) -> DriveFile | None:
         """The ticket's video in the folder. None: it has none, or it isn't made yet."""
         wish = ticket.video
         if wish.kind == "none":
@@ -174,7 +212,10 @@ class Intake:
         if self.storage is None:
             raise TicketProblem("Video storage isn't connected to the worker yet.")
         if wish.kind == "make":
-            named = re.compile(rf"{re.escape(ticket.key)}(?!\d)", re.I)
+            tail = r"(?!\d)"
+            if ask is not None:  # exactly the version he is waiting for, never an older one
+                tail = rf"-v{ask.version}(?!\d)" if ask.version > 1 else r"(?!\d|-v\d)"
+            named = re.compile(re.escape(ticket.key) + tail, re.I)
             found = [f for f in files if named.match(f.name) and f.mime == "video/mp4"]
             if not found:
                 return None
