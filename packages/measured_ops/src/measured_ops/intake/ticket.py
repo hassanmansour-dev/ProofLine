@@ -3,6 +3,7 @@
     Platforms: LinkedIn, TikTok
     Post at: 2027-01-05 09:00
     Video: episode 4.mp4
+    Language: French
     Title: Only YouTube shows it
     Caption:
     Everything from here to the end, word for word.
@@ -15,6 +16,7 @@ plain-text form stops the ticket instead of being dropped.
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
@@ -41,6 +43,7 @@ class PostTicket:
     video: VideoWish
     title: str
     post_at: datetime | None
+    language: Literal["en", "fr"] | None = None  # None: not said, so the video's folder may
 
 
 def _inline(nodes: Any) -> str:
@@ -89,7 +92,9 @@ def plain_text(description: Mapping[str, Any] | None) -> str:
     return "\n\n".join(_blocks((description or {}).get("content")))
 
 
-_FIELD = re.compile(r"^\s*(platforms?|post at|video|title|caption)\s*:[ \t]*(.*)$", re.I | re.S)
+_FIELD = re.compile(
+    r"^\s*(platforms?|post at|video|language|title|caption)\s*:[ \t]*(.*)$", re.I | re.S
+)
 _DRIVE = re.compile(r"^https://(?:drive|docs)\.google\.com/\S*?(?:/d/|[?&]id=)([\w-]{10,})")
 _TIMES = ("%Y-%m-%d %H:%M", "%Y-%m-%d %I:%M %p", "%Y-%m-%d %I:%M%p", "%Y-%m-%d %I %p")
 _MAKE = ("make it", "make", "create", "create it", "does not exist")
@@ -132,6 +137,26 @@ def _when(value: str, zone: ZoneInfo) -> datetime | None:
     raise TicketProblem(f'I can\'t read the time "{value[:40]}". Write it like 2027-01-05 09:00.')
 
 
+_LANGUAGES: dict[str, Literal["en", "fr"]] = {
+    **dict.fromkeys(("english", "anglais", "en"), "en"),
+    **dict.fromkeys(("french", "français", "francais", "fr"), "fr"),
+}
+
+
+def language_of(name: str) -> Literal["en", "fr"] | None:
+    """The language a word names, on a ticket or as the name of a folder."""
+    return _LANGUAGES.get(unicodedata.normalize("NFC", name).strip().lower())
+
+
+def _language(value: str) -> Literal["en", "fr"] | None:
+    if not value:
+        return None
+    found = language_of(value.rstrip("."))
+    if found is None:
+        raise TicketProblem(f'I don\'t know the language "{value[:40]}". Write English or French.')
+    return found
+
+
 def _video(value: str) -> VideoWish:
     low = value.lower().rstrip(".")
     if low in ("", "none", "no"):
@@ -164,4 +189,5 @@ def read_ticket(
         video=_video(fields.get("video", "")),
         title=fields.get("title") or summary,
         post_at=_when(fields.get("post at", ""), zone),
+        language=_language(fields.get("language", "")),
     )

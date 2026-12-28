@@ -10,6 +10,7 @@ import logging
 import os
 import re
 import time
+import unicodedata
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -20,7 +21,7 @@ from pydantic import ValidationError
 
 from measured_ops.intake.clients import Drive, DriveFile, Jira, RawTicket, Storage, as_doc
 from measured_ops.intake.config import IntakeConfig, load_intake_config
-from measured_ops.intake.ticket import PostTicket, TicketProblem, read_ticket
+from measured_ops.intake.ticket import PostTicket, TicketProblem, language_of, read_ticket
 from measured_ops.intake.videos import VideoAsks, file_name
 from measured_ops.ops_store import PgOpsStore, TicketRow, UntoldPost, VideoAsk
 from measured_ops.posting.checks import SHAPE as VIDEO_ONLY
@@ -191,6 +192,8 @@ class Intake:
             inputs["video"] = {"path": _path(file), "name": file.name[:200], "size": file.size}
         if platform == "youtube":
             inputs["title"] = ticket.title
+        if (ticket.language or _folder_language(file)) == "fr":
+            inputs["language"] = "fr"
         try:
             connector = self.facts.channel(channel).connector
             PublishParams.model_validate({**inputs, "connector": connector})
@@ -220,10 +223,17 @@ class Intake:
             if not found:
                 return None
         else:
-            names = (wish.ref.lower(), f"{wish.ref.lower()}.mp4")
-            found = [f for f in files if f.id == wish.ref or f.name.lower() in names]
+            found = [f for f in files if f.id == wish.ref] or _named(wish.ref, files)
             if not found:
-                raise TicketProblem("That video isn't in the Measured Ops videos folder.")
+                raise TicketProblem(
+                    "That video isn't in the Measured Ops videos folder or a folder inside it."
+                )
+            if len({f.md5 for f in found}) > 1:
+                where = ", ".join(sorted("/".join((*f.folder, f.name)) for f in found))
+                raise TicketProblem(
+                    f"More than one video has that name: {where}. Write its folder too, like"
+                    " French/episode 4.mp4, or paste its Drive link."
+                )
         file = found[0]
         if file.mime != "video/mp4":
             raise TicketProblem(f"{file.name} isn't an MP4 video.")
@@ -279,6 +289,32 @@ class Intake:
             await storage.delete(done)
             await self.store.forget_media(done)
             log.info("intake: %d finished video(s) deleted from storage", len(done))
+
+
+def _same(name: str) -> str:
+    """Accents can be stored in two ways that look alike: a file from a Mac has the other one."""
+    return unicodedata.normalize("NFC", name).strip().casefold()
+
+
+def _named(ref: str, files: list[DriveFile]) -> list[DriveFile]:
+    """The files with this name, with or without .mp4, and with the folders written before it."""
+    names = (_same(ref), f"{_same(ref)}.mp4")
+    if found := [f for f in files if _same(f.name) in names]:
+        return found
+    *folders, name = (_same(part) for part in ref.split("/"))
+    return [
+        f
+        for f in files
+        if folders
+        and _same(f.name) in (name, f"{name}.mp4")
+        and [_same(x) for x in f.folder][-len(folders) :] == folders
+    ]
+
+
+def _folder_language(file: DriveFile | None) -> str | None:
+    """A video in a folder called French is in French: the nearest folder that names one."""
+    folders = file.folder if file is not None else ()
+    return next((found for name in reversed(folders) if (found := language_of(name))), None)
 
 
 def _path(file: DriveFile) -> str:
