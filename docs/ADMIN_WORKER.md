@@ -45,13 +45,17 @@ Give the ticket the intake's label and write its description like this:
 Platforms: LinkedIn, TikTok
 Post at: 2027-01-05 09:00
 Video: episode 4.mp4
+Language: French
 Title: only YouTube shows it
 Caption:
 Everything from here on, word for word.
 ```
 
 `Post at` can be left out: the post goes out after the yes. `Video` is a file name in the
-folder, a Drive link, `none`, or `make it`, which waits for a file named after the ticket. A
+folder or in any folder inside it, with folders before it when two videos share a name
+(`French/episode 4.mp4`), a Drive link, `none`, or `make it`, which waits for a file named after the ticket.
+`Language` is English or French. Without it, a video in a folder called French or English says it,
+and anything else is English. A French post gets the check of its French. A
 ticket that can't be used shows in `/admin` with the reason.
 
 A video asked for in `/admin` can start from an open ticket or without one (ADR-0032). Without one,

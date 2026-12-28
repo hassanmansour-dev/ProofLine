@@ -20,7 +20,9 @@ from measured_ops.tools.errors import ToolConfigError, ToolError, ToolUnavailabl
 TOKEN_URL = "https://oauth2.googleapis.com/token"
 DRIVE_URL = "https://www.googleapis.com/drive/v3/files"
 DRIVE_SCOPE = "https://www.googleapis.com/auth/drive.readonly"
-FILE_FIELDS = "id,name,size,mimeType,md5Checksum"
+FILE_FIELDS = "id,name,size,mimeType,md5Checksum,parents,modifiedTime"
+FOLDER = "application/vnd.google-apps.folder"
+FOLDERS_AT_ONCE, MAX_FOLDERS = 40, 300
 
 
 class _Http:
@@ -246,6 +248,7 @@ class DriveFile:
     size: int
     mime: str
     md5: str
+    folder: tuple[str, ...] = ()  # the folders it is in, from the shared one down
 
 
 class Drive(_Http):
@@ -287,21 +290,53 @@ class Drive(_Http):
         return {"Authorization": f"Bearer {self._token}"}
 
     async def files(self) -> list[DriveFile]:
-        """The folder's files, newest first."""
+        """The files of the folder and of every folder inside it, newest first."""
+        found: list[tuple[str, DriveFile]] = []
+        level: dict[str, tuple[str, ...]] = {self._folder: ()}
+        seen = set(level)
+        while level:
+            inside: dict[str, tuple[str, ...]] = {}
+            parents = list(level)
+            for i in range(0, len(parents), FOLDERS_AT_ONCE):
+                for f in await self._inside(parents[i : i + FOLDERS_AT_ONCE]):
+                    where = next((level[p] for p in f.get("parents", []) if p in level), None)
+                    if where is None:
+                        continue
+                    if f["mimeType"] == FOLDER:
+                        if f["id"] not in seen:
+                            seen.add(f["id"])
+                            inside[f["id"]] = (*where, str(f["name"]))
+                    elif "size" in f and "md5Checksum" in f:  # a Google document has none
+                        file = DriveFile(
+                            f["id"],
+                            f["name"],
+                            int(f["size"]),
+                            f["mimeType"],
+                            f["md5Checksum"],
+                            where,
+                        )
+                        found.append((str(f.get("modifiedTime", "")), file))
+            if len(seen) > MAX_FOLDERS:
+                raise ToolError(f"The video folder has more than {MAX_FOLDERS} folders in it")
+            level = inside
+        found.sort(key=lambda x: x[0], reverse=True)
+        return [file for _, file in found]
+
+    async def _inside(self, parents: list[str]) -> list[dict[str, Any]]:
         params = {
-            "q": f"'{self._folder}' in parents and trashed = false",
-            "fields": f"files({FILE_FIELDS})",
-            "orderBy": "modifiedTime desc",
+            "q": f"({' or '.join(f"'{p}' in parents" for p in parents)}) and trashed = false",
+            "fields": f"nextPageToken,files({FILE_FIELDS})",
             "pageSize": "1000",
             "supportsAllDrives": "true",
             "includeItemsFromAllDrives": "true",
         }
-        body = await self._json("GET", DRIVE_URL, params=params, headers=await self._headers())
-        return [
-            DriveFile(f["id"], f["name"], int(f["size"]), f["mimeType"], f["md5Checksum"])
-            for f in body.get("files", [])
-            if "size" in f and "md5Checksum" in f  # a folder or a Google document has none
-        ]
+        out: list[dict[str, Any]] = []
+        while True:
+            body = await self._json("GET", DRIVE_URL, params=params, headers=await self._headers())
+            out += body.get("files", [])
+            if not body.get("nextPageToken"):
+                return out
+            params["pageToken"] = str(body["nextPageToken"])
 
     async def download(self, file: DriveFile) -> bytes:
         params = {"alt": "media", "supportsAllDrives": "true"}

@@ -131,6 +131,7 @@ def test_the_fields_can_share_one_paragraph_and_the_video_can_be_a_link() -> Non
         (("Platforms: myspace", "Caption: Words."), "myspace"),
         (("Platforms: LinkedIn", "Post at: Tuesday", "Caption: Words."), "Tuesday"),
         (("Platforms: LinkedIn", "Video: https://example.com/a", "Caption: W."), "Google Drive"),
+        (("Platforms: LinkedIn", "Language: Arabic", "Caption: W."), "English or French"),
         (("Platforms: LinkedIn", "Caption: W.", {"type": "mediaSingle"}), "mediaSingle"),
     ],
 )
@@ -163,6 +164,7 @@ class World:
     def __init__(self) -> None:
         self.issues: list[dict[str, Any]] = []
         self.files: list[dict[str, Any]] = []
+        self.listed: list[list[str]] = []  # the folders each question to Drive was about
         self.comments: list[tuple[str, str]] = []
         self.stored: dict[str, tuple[bytes, str]] = {}  # path → bytes, created_at
         self.jira_status = 200
@@ -181,10 +183,23 @@ class World:
         self.issues = [i for i in self.issues if i["key"] != key]
         self.issues.append({"key": key, "fields": {"summary": "S", "description": doc(*lines)}})
 
-    def video(self, name: str, *, size: int = len(CLIP), file_id: str = "drivefile01") -> None:
-        md5 = hashlib.md5(CLIP, usedforsecurity=False).hexdigest()
+    def video(
+        self,
+        name: str,
+        *,
+        size: int = len(CLIP),
+        file_id: str = "drivefile01",
+        folder: str = "demofolder01",
+        md5: str = hashlib.md5(CLIP, usedforsecurity=False).hexdigest(),
+    ) -> None:
         meta = {"id": file_id, "name": name, "size": str(size), "mimeType": "video/mp4"}
-        self.files.insert(0, {**meta, "md5Checksum": md5})
+        at = f"2027-01-01T00:00:{len(self.files):02}Z"
+        self.files.insert(0, {**meta, "md5Checksum": md5, "parents": [folder], "modifiedTime": at})
+
+    def folder(self, name: str, file_id: str, parent: str = "demofolder01") -> str:
+        kind = "application/vnd.google-apps.folder"
+        self.files.append({"id": file_id, "name": name, "mimeType": kind, "parents": [parent]})
+        return file_id
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         host, path = request.url.host, request.url.path
@@ -243,7 +258,13 @@ class World:
             if request.url.params.get("alt") == "media":
                 self.downloads += 1
                 return httpx.Response(200, content=CLIP)
-            return httpx.Response(200, json={"files": self.files})
+            wanted = re.findall(r"'([^']+)' in parents", request.url.params["q"])
+            self.listed.append(wanted)
+            inside = [f for f in self.files if f["parents"][0] in wanted]
+            start = int(request.url.params.get("pageToken", "0"))
+            page = {"files": inside[start : start + 2]}  # two at a time: every list has pages
+            more = {"nextPageToken": str(start + 2)} if inside[start + 2 :] else {}
+            return httpx.Response(200, json={**page, **more})
         if path == "/auth/v1/token":
             return httpx.Response(200, json={"access_token": "s", "expires_in": 3600})
         assert request.headers["authorization"] == "Bearer s"
@@ -364,6 +385,66 @@ async def test_what_stops_a_ticket_is_said_in_admin(desk: Desk, lines: Any, says
     assert (state, desk.jobs()) == ("problem", [])
     assert says in note
     assert desk.db.rpc("ops_plan()")["tickets"][0]["note"] == note
+
+
+async def test_a_video_is_found_in_the_folders_inside_the_folder(desk: Desk) -> None:
+    french = desk.world.folder("French", "folderfrench")
+    level = desk.world.folder("Niveau 1", "folderlevel1", french)
+    for n in range(3):
+        desk.world.video(f"other {n}.mp4", file_id=f"otherfile{n}00")
+    # The same name, with its accent stored the other way, as a Mac does.
+    desk.world.video("De\u0301butant 3.mp4", file_id="drivefile09", folder=level)
+    desk.world.ticket(
+        "DEMO-1", "Platforms: LinkedIn", "Video: D\u00e9butant 3", "Caption:", "Des mots."
+    )
+    await desk.run()
+    [[inputs, _, _]] = desk.jobs()
+    assert inputs["video"]["name"] == "De\u0301butant 3.mp4"
+    assert inputs["language"] == "fr"  # from the folder, two up
+    assert desk.world.listed[-1] == ["folderlevel1"]
+
+
+@pytest.mark.parametrize(
+    ("line", "folder", "language"),
+    [
+        ("", "", None),
+        ("", "English", None),
+        ("", "Made by Claude", None),
+        ("", "fran\u00e7ais", "fr"),
+        ("Language: French", "", "fr"),
+        ("Language: English", "French", None),  # the ticket's word counts
+    ],
+)
+async def test_the_language_of_a_post(
+    desk: Desk, line: str, folder: str, language: str | None
+) -> None:
+    where = desk.world.folder(folder, "foldernamed1") if folder else "demofolder01"
+    desk.world.video("a.mp4", folder=where)
+    desk.world.ticket("DEMO-1", "Platforms: LinkedIn", "Video: a.mp4", line, "Caption:", "W.")
+    await desk.run()
+    [[inputs, _, _]] = desk.jobs()
+    assert inputs.get("language") == language
+
+
+async def test_two_videos_with_one_name_are_not_guessed_between(desk: Desk) -> None:
+    for name in ("English", "French"):
+        desk.world.folder(name, f"folder{name}")
+        desk.world.video(
+            "a.mp4", file_id=f"file{name}000", folder=f"folder{name}", md5=f"{len(name):032}"
+        )
+    desk.world.ticket("DEMO-1", "Platforms: LinkedIn", "Video: a.mp4", "Caption:", "W.")
+    [(_, state, note)] = await desk.run()
+    assert state == "problem"
+    assert "English/a.mp4, French/a.mp4" in note
+    assert desk.jobs() == []
+    for f in desk.world.files:
+        f["md5Checksum"] = hashlib.md5(CLIP, usedforsecurity=False).hexdigest()
+        if f["id"] == "fileEnglish000":
+            f["md5Checksum"] = "0" * 32
+    desk.world.ticket("DEMO-1", "Platforms: LinkedIn", "Video: french/a.mp4", "Caption:", "W.")
+    await desk.run()
+    [[inputs, _, _]] = desk.jobs()
+    assert inputs["language"] == "fr"
 
 
 async def test_a_ticket_far_ahead_waits_and_a_closed_one_leaves_the_list(desk: Desk) -> None:
